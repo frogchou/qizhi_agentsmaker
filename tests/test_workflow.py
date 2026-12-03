@@ -15,7 +15,7 @@ class Endpoint:
         self.requests=[]
         self.status="pending_review"
 
-    def call(self,method,route,data=None):
+    def call(self,method,route,data=None,**options):
         self.requests.append((method,route,data))
         if route=="contract":
             return {"role":self.base,"apiVersion":1,"options":{},"transactions":{},"agentRules":{}}
@@ -70,3 +70,53 @@ class WorkflowTests(unittest.TestCase):
             self.test_api.base="another-test-server"
             with self.assertRaises(ApiError):
                 self.studio.contract()
+
+    def test_manual_submission_without_trial_is_pending_and_contains_no_receipt(self):
+        request={"packageDigest":self.digest,"submissionMode":"manual_review"}
+        release=self.studio.release("text-check",request)
+        self.assertEqual(release["status"],"pending_review")
+        self.assertFalse(self.test_api.requests)
+        body=self.prod_api.requests[-1][2]
+        self.assertEqual(body["submission"],{"mode":"manual_review","testState":"not_run"})
+        self.assertNotIn("receipt",body)
+        self.assertEqual(len(self.store.get("text-check")["versions"]),1)
+
+    def test_manual_submission_uses_real_state_and_does_not_accept_trial(self):
+        self.studio.start_trial("text-check",{"packageDigest":self.digest,"goal":"统计字数","requestId":"x"})
+        data={"packageDigest":self.digest,"submissionMode":"manual_review"}
+        for raw,expected in (("failed","failed"),("awaiting_review","awaiting_review"),("assembly_preparing","running")):
+            with self.subTest(raw),patch.object(self.test_api,"call",return_value={
+              "trialId":"test-run","state":raw,"run":{"packageDigest":self.digest,"businessReview":{"status":"missing","secretText":"private"}}
+            }) as read:
+                self.studio.release("text-check",data)
+                read.assert_called_once_with("GET","trials/test-run",timeout=5)
+                wire=self.prod_api.requests[-1][2]
+                self.assertEqual(wire["submission"],{"mode":"manual_review","trialId":"test-run","testState":expected,"businessReview":"missing"})
+                self.assertNotIn("receipt",wire)
+                self.assertNotIn("private",json.dumps(wire))
+        self.assertIsNone(self.store.owned_trial("test-run")["receipt"])
+        with patch.object(self.test_api,"call",side_effect=ApiError(503,"offline")):
+            self.studio.release("text-check",data)
+            self.assertEqual(self.prod_api.requests[-1][2]["submission"]["testState"],"unavailable")
+
+    def test_manual_submission_does_not_mix_snapshots_or_override_evidence(self):
+        self.studio.start_trial("text-check",{"packageDigest":self.digest,"goal":"统计字数","requestId":"x"})
+        other="b"*64
+        with self.store.connection(True) as db:
+            db.execute("INSERT INTO candidates VALUES(?,?,?,?)",(other,"text-check","1.0.1","新版本"))
+        data={"packageDigest":other,"submissionMode":"manual_review","trialId":"test-run"}
+        with self.assertRaises(ApiError) as mismatch:self.studio.release("text-check",data)
+        self.assertEqual(mismatch.exception.status,409)
+        with self.assertRaises(ApiError):self.studio.release("text-check",{**data,"testState":"passed"})
+        with self.assertRaises(ApiError):self.studio.release("text-check",{**data,"submissionMode":"typo"})
+        self.assertFalse(self.prod_api.requests)
+        signed={"signature":"from-test-instance"}
+        self.studio.trial("test-run",accept={})
+        self.studio.release("text-check",{"trialId":"test-run"})
+        self.assertEqual(self.prod_api.requests[-1][2]["receipt"],signed)
+        self.assertNotIn("submission",self.prod_api.requests[-1][2])
+        with patch.object(self.test_api,"call",return_value={"trialId":"test-run","state":"accepted",
+                  "run":{"packageDigest":self.digest},"receipt":signed}):
+            self.studio.release("text-check",{**data,"packageDigest":self.digest})
+            self.assertEqual(self.prod_api.requests[-1][2]["submission"]["testState"],"accepted")
+            self.assertNotIn("receipt",self.prod_api.requests[-1][2])

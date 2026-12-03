@@ -26,7 +26,7 @@
 | POST /trials/{trialId}/interactions/{interactionId}/respond | 传 response 及 requestId（或 Idempotency-Key 头），可携带 message、inputIds。 |
 | GET /trials/{trialId}/artifacts/{artifactId}、POST /trials/{trialId}/stop | 下载交付或停止工单。 |
 | POST /trials/{trialId}/accept | 提交 feedback、可选 reviewId，服务保存认可后的签名回执。 |
-| POST /agents/{id}/releases | 传 trialId。服务发送已测试 ZIP 和回执，响应含 status。 |
+| POST /agents/{id}/releases | 人工提审传 `{submissionMode:"manual_review",packageDigest,trialId?}`。以所选封存版本为准，未指定试跑时取该版本最近一次记录。未试跑、试跑未通过或测试中台暂不可用均可提交。旧客户端仍可只传 trialId，使用该试跑的签名认可回执。响应含工厂 status。 |
 | GET /agents/{id}/releases/{version} | 刷新正式中台登记状态，更新本地显示。 |
 
 ### 多轮对话和确认生成

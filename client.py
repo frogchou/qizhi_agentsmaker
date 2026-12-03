@@ -23,14 +23,14 @@ class Middle:
             raise ValueError(prefix+"_URL 必须是有效的中台地址")
         self.opener = build_opener(NoRedirect())
 
-    def call(self, method, path, data=None, *, content_type="application/json", headers=None, binary=False):
+    def call(self, method, path, data=None, *, content_type="application/json", headers=None, binary=False, timeout=120):
         if not self.base or not self.token:
             raise ApiError(503, "装配平台尚未配置目标中台地址和服务 Key")
         payload = data if isinstance(data,bytes) else json.dumps(data,ensure_ascii=False).encode() if data is not None else None
         request = Request(self.base+"/v1/assembly-platform/"+path, data=payload, method=method,
                           headers={"Authorization":"Bearer "+self.token,"Content-Type":content_type,**(headers or {})})
         try:
-            response = self.opener.open(request, timeout=120)
+            response = self.opener.open(request, timeout=timeout)
         except HTTPError as exc:
             try:
                 message = json.loads(exc.read(32*1024)).get("message")

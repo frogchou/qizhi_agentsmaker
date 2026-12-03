@@ -317,17 +317,61 @@ class Studio:
         return result
 
     def release(self,key,data):
-        trial_id=string(data,"trialId",64)
-        trial=self.store.owned_trial(trial_id)
-        if trial["agent"]!=key:
-            raise ApiError(409,"试跑属于另一智能体")
-        receipt=json.loads(trial["receipt"]) if trial["receipt"] else self.trial(trial_id).get("receipt")
-        if not receipt:
-            raise ApiError(409,"请先认可此候选的测试结果")
-        body={**self.package(key,trial["digest"]),"receipt":receipt}
+        manual=data.get("submissionMode")=="manual_review"
+        if set(data)-({"submissionMode","packageDigest","trialId"} if manual else {"trialId"}):
+            raise ApiError(400,"提审请求格式无效")
+        if manual:
+            digest=string(data,"packageDigest",64,DIGEST)
+            self.store.candidate(key,digest)
+            trial_id=string(data,"trialId",64) if "trialId" in data else None
+            if trial_id is None:
+                with self.store.connection() as db:
+                    last=db.execute("SELECT id FROM trials WHERE digest=? ORDER BY rowid DESC LIMIT 1",(digest,)).fetchone()
+                trial_id=last[0] if last else None
+        else:
+            trial_id=string(data,"trialId",64)
+            digest=None
+        evidence={"submission":{"mode":"manual_review","testState":"not_run"}}
+        if trial_id is not None:
+            trial=self.store.owned_trial(trial_id)
+            if trial["agent"]!=key or (digest is not None and digest!=trial["digest"]):
+                raise ApiError(409,"试跑与所选项目或封存版本不匹配")
+            digest=trial["digest"]
+            if manual:
+                evidence=self.manual_evidence(trial_id,digest)
+            else:
+                receipt=json.loads(trial["receipt"]) if trial["receipt"] else self.trial(trial_id).get("receipt")
+                if not receipt:
+                    raise ApiError(409,"此试跑尚无认可回执；可以选择封存版本并按人工判断提交工厂审核")
+                evidence={"receipt":receipt}
+        body={**self.package(key,digest),**evidence}
         result=self.production.call("POST","releases",body)
         self.record_status(key,body["version"],body["packageDigest"],result)
         return result
+
+    def manual_evidence(self,trial_id,digest):
+        submission={"mode":"manual_review","trialId":trial_id,"testState":"unavailable"}
+        try:
+            detail=self.test.call("GET","trials/"+trial_id,timeout=5)
+        except ApiError:
+            return {"submission":submission}
+        run=detail.get("run")
+        if detail.get("trialId")!=trial_id or not isinstance(run,dict) or run.get("packageDigest")!=digest:
+            return {"submission":submission}
+        state=detail.get("state")
+        if state in ("awaiting_review","accepted","failed","stopped"):
+            submission["testState"]=state
+        elif state in ("cancelled","interrupted","rejected","planning_failed","self_check_failed"):
+            submission["testState"]="stopped" if state=="cancelled" else "failed"
+        elif state in ("assembly_preparing","queued","received","running","planning","planned","awaiting_user_input","testing","checking","stopping"):
+            submission["testState"]="running"
+        else:
+            submission["testState"]="other"
+        review=run.get("businessReview")
+        if isinstance(review,dict) and review.get("status") in ("met","human_confirmed","needs_review","missing","unassessed",
+              "no_criteria","no_evidence","candidate_incomplete","native_file_missing","native_session_missing"):
+            submission["businessReview"]=review["status"]
+        return {"submission":submission}
 
     def record_status(self,key,version,digest,result):
         if (result.get("agentId"),result.get("version"),result.get("packageDigest"))!=(key,version,digest) or not result.get("status"):
