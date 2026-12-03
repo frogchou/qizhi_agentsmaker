@@ -1,0 +1,20 @@
+{
+  "name": "qizhi-assembly-platform",
+  "version": "0.1.0",
+  "private": true,
+  "description": "栖知独立智能体装配平台",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test tests/authoring.test.cjs",
+    "test:engine": "node --import tsx --test tests/authoring.test.cjs"
+  },
+  "dependencies": {
+    "@sinclair/typebox": "0.34.52",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3",
+    "yaml": "2.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5"
+  }
+}

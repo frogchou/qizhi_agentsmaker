@@ -1,0 +1,4 @@
+* text=auto eol=lf
+# The worker and type declaration participate in the runtime build fingerprint.
+packages/assembled-agent/src/container.cjs -text
+packages/assembled-agent/src/sdk.d.ts -text

@@ -1,0 +1,223 @@
+import base64
+import binascii
+import json
+import os
+import hashlib
+import subprocess
+import tempfile
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from client import Middle
+from store import ApiError, DIGEST, SELECTIONS, Store, string
+from unpack import unpack_bytes
+
+ROOT = Path(__file__).resolve().parent
+
+
+def engine(data):
+    # The authoring subprocess receives Codex's own login environment and no HTTP service keys.
+    env = {k:v for k,v in os.environ.items() if not k.startswith("STUDIO_") and k != "MG_ASSEMBLY_PLATFORM_PROMOTION_KEY"}
+    build = data.get("build")
+    if build:
+        env["MG_ASSEMBLY_IMAGE"] = build["image"]
+    result = subprocess.run(["node","--import","tsx",str(ROOT/"engine.ts")],cwd=ROOT,env=env,
+                            input=json.dumps(data).encode(),capture_output=True)
+    if result.returncode:
+        raise ApiError(422,result.stderr.decode("utf-8","replace").strip()[-1500:] or "本地装配引擎失败")
+    return json.loads(result.stdout)
+
+
+class Studio:
+    def __init__(self, store, test=None, production=None):
+        self.store=store
+        self.test=test or Middle("test")
+        self.production=production or Middle("production")
+        self.jobs=ThreadPoolExecutor(max_workers=2,thread_name_prefix="assembly")
+
+    def cached_authoring(self,lookup,fetch):
+        target=hashlib.sha256((self.test.base+"\0"+self.test.token).encode()).hexdigest()
+        if os.getenv("STUDIO_OFFLINE_AUTHORING")=="1":
+            with self.store.connection() as db:
+                row=db.execute("SELECT payload FROM authoring_cache WHERE target=? AND lookup=?",(target,lookup)).fetchone()
+            if not row:
+                raise ApiError(409,"尚无当前测试中台的离线快照，请先在线读取相应声明及资源")
+            return json.loads(row[0])
+        value=fetch()
+        with self.store.connection(True) as db:
+            db.execute("INSERT OR REPLACE INTO authoring_cache(target,lookup,payload) VALUES(?,?,?)",
+                       (target,lookup,json.dumps(value,ensure_ascii=False)))
+        return value
+
+    def contract(self):
+        contract=self.cached_authoring("contract",lambda: self.test.call("GET","contract"))
+        if contract.get("apiVersion")!=1 or contract.get("role")!="test":
+            raise ApiError(409,"目标须为兼容 v1 接口的测试中台")
+        return contract
+
+    def resource_lock(self,config):
+        if not config["skills"] and not config["mcpTools"]:
+            return {"skills":[],"mcpTools":[]}
+        lookup="lock:"+json.dumps([config["skills"],config["mcpTools"]],separators=(",",":"))
+        return self.cached_authoring(lookup,lambda: self.test.call("POST","resource-lock",config))
+
+    def candidate_dir(self, digest):
+        if not isinstance(digest,str) or not DIGEST.fullmatch(digest):
+            raise ApiError(400,"包摘要无效")
+        return self.store.root/"candidates"/digest
+
+    def save_candidate(self, db, path, key, version, name, digest):
+        dest=self.candidate_dir(digest)
+        dest.parent.mkdir(exist_ok=True)
+        if not dest.is_dir():
+            path.rename(dest)
+        db.execute("INSERT OR IGNORE INTO candidates(digest,agent,version,name) VALUES(?,?,?,?)",(digest,key,version,name))
+
+    def import_candidate(self, key, data, expected_version=None):
+        project=self.store.get(key)
+        digest=string(data,"packageDigest",64,DIGEST)
+        try:
+            raw=base64.b64decode(string(data,"archiveBase64",16*1024*1024),validate=True)
+        except (ValueError,binascii.Error) as exc:
+            raise ApiError(400,"归档编码无效") from exc
+        with tempfile.TemporaryDirectory(dir=self.store.root) as tmp:
+            path=Path(tmp)/"package"
+            path.mkdir()
+            try:
+                unpack_bytes(raw,path)
+            except (ValueError,OSError,RuntimeError,EOFError,zipfile.BadZipFile) as exc:
+                raise ApiError(400,"候选 ZIP 无效") from exc
+            config=engine({"action":"verify","path":str(path),"digest":digest})
+            if config["agentId"]!=key:
+                raise ApiError(409,"ZIP 中的智能体标识与此项目不同")
+            if expected_version is not None and config["version"]!=expected_version:
+                raise ApiError(409,"来源版本与已核验封包不符")
+            with self.store.connection(True) as db:
+                self.store.agent(key,db)
+                self.save_candidate(db,path,key,config["version"],project["displayName"],digest)
+        return {"agentId":key,"version":config["version"],"packageDigest":digest,"state":"candidate"}
+
+    def generate(self,key,data):
+        op,project,messages=self.store.enqueue(key,data)
+        self.jobs.submit(self._generate,op,project,messages)
+        return {"operationId":op,"state":"queued"}
+
+    def workspace(self,key,data=None,selected=None):
+        with self.store.connection() as db:
+            state=self.store.workspace_state(key,db,selected)
+        skipped=[]
+        if data is not None:
+            if set(data)!={"revision","files"} or type(data["revision"]) is not int or not isinstance(data["files"],list):
+                raise ApiError(400,"请提供 revision 和文件列表，每项包含相对路径和 UTF-8 正文")
+            if data["revision"]!=state["revision"]:
+                raise ApiError(409,"草稿已更新，请刷新工作区后重试")
+            try:
+                merged=engine({"action":"mergeWorkspace","current":state["files"],"files":data["files"]})
+            except ApiError as exc:
+                raise ApiError(400,str(exc)) from exc
+            state=self.store.save_workspace(key,data["revision"],merged["files"])
+            skipped=merged["skipped"]
+        digest=state["basePackageDigest"]
+        sources=engine({"action":"workspaceSources","agentId":key,"previous":{"digest":digest,"path":str(self.candidate_dir(digest))}}) if digest else []
+        return {**state,"sourceFiles":sources,"skipped":skipped}
+
+    def _generate(self,op,project,messages):
+        try:
+            with self.store.connection(True) as db:
+                db.execute("UPDATE operations SET state='running' WHERE id=?",(op,))
+            contract=self.contract()
+            build=contract["agentRules"].get("build")
+            if not build:
+                raise ApiError(503,"测试中台尚未配置装配构建镜像")
+            with tempfile.TemporaryDirectory(dir=self.store.root) as tmp:
+                work=Path(tmp)
+                candidate=work/"candidate"
+                frozen=project["workspace"]
+                digest=frozen["basePackageDigest"]
+                previous={"path":str(self.candidate_dir(digest)),"digest":digest} if digest else None
+                context={"materials":frozen["files"],"previous":previous}
+                proposal=engine({"action":"propose","work":tmp,"project":project,"messages":messages,"options":contract["options"],**context})
+                if proposal.get("kind")!="draft":
+                    message=proposal.get("question") or proposal.get("reply") or "请补充工作说明"
+                    if proposal.get("blocker"):
+                        message=proposal["blocker"]["reason"]+" "+message
+                    raise ApiError(422,message)
+                config={**proposal["config"], "agentId":project["agentId"],"version":project["version"],
+                        "displayName":project["displayName"],"useRuntimeNative":project["config"].get("useRuntimeNative",True),
+                        "acceptanceModel":"package_expectations"}
+                config.pop("nativeSkills",None)
+                for field in SELECTIONS:
+                    config[field]=project["config"].get(field,[])
+                lock=self.resource_lock(config)
+                sealed=engine({"action":"generate","config":config,"build":build,"resources":lock,"work":tmp,"path":str(candidate),
+                               "instruction":messages[-1]["content"],"options":contract["options"],**context})
+                digest=sealed["packageDigest"]
+                with self.store.connection(True) as db:
+                    self.save_candidate(db,candidate,project["agentId"],project["version"],project["displayName"],digest)
+                    db.execute("UPDATE agents SET config=?,revision=revision+1 WHERE id=? AND revision=?",
+                               (json.dumps(config,ensure_ascii=False),project["agentId"],project["revision"]))
+                    db.execute("UPDATE operations SET state='completed',message=?,digest=? WHERE id=?",
+                               (proposal.get("reply") or "候选已生成并通过固定用例",digest,op))
+        except Exception as exc:
+            with self.store.connection(True) as db:
+                db.execute("UPDATE operations SET state='failed',message=? WHERE id=?",(str(exc)[:2000],op))
+
+    def package(self, key, digest):
+        import io
+        row=self.store.candidate(key,digest)
+        root=self.candidate_dir(digest)
+        output=io.BytesIO()
+        with zipfile.ZipFile(output,"w",zipfile.ZIP_DEFLATED) as archive:
+            for path in sorted(root.rglob("*")):
+                if path.is_file() and not path.is_symlink():
+                    archive.write(path,path.relative_to(root).as_posix())
+        return {"agentId":key,"version":row["version"],"packageDigest":digest,
+                "archiveBase64":base64.b64encode(output.getvalue()).decode("ascii")}
+
+    def start_trial(self,key,data):
+        body={k:data[k] for k in ("requestId","trialMode","goal","input","inputIds") if k in data}
+        body.update(self.package(key,data.get("packageDigest")))
+        trial=self.test.call("POST","trials",body)
+        with self.store.connection(True) as db:
+            db.execute("INSERT OR IGNORE INTO trials(id,digest) VALUES(?,?)",(trial["trialId"],body["packageDigest"]))
+        return trial
+
+    def trial(self,trial,accept=None):
+        self.store.owned_trial(trial)
+        result=self.test.call("GET","trials/"+trial) if accept is None else self.test.call("POST","trials/"+trial+"/accept",accept)
+        if result.get("readyForPromotion") and result.get("receipt"):
+            with self.store.connection(True) as db:
+                db.execute("UPDATE trials SET receipt=? WHERE id=?",(json.dumps(result["receipt"]),trial))
+        return result
+
+    def release(self,key,data):
+        trial_id=string(data,"trialId",64)
+        trial=self.store.owned_trial(trial_id)
+        if trial["agent"]!=key:
+            raise ApiError(409,"试跑属于另一智能体")
+        receipt=json.loads(trial["receipt"]) if trial["receipt"] else self.trial(trial_id).get("receipt")
+        if not receipt:
+            raise ApiError(409,"请先认可此候选的测试结果")
+        body={**self.package(key,trial["digest"]),"receipt":receipt}
+        result=self.production.call("POST","releases",body)
+        self.record_status(key,body["version"],body["packageDigest"],result)
+        return result
+
+    def record_status(self,key,version,digest,result):
+        if (result.get("agentId"),result.get("version"),result.get("packageDigest"))!=(key,version,digest) or not result.get("status"):
+            raise ApiError(502,"中台回执与本次推送不符")
+        with self.store.connection(True) as db:
+            db.execute("""INSERT INTO releases(agent,version,digest,status) VALUES(?,?,?,?)
+                          ON CONFLICT(agent,version) DO UPDATE SET status=excluded.status WHERE releases.digest=excluded.digest""",
+                       (key,version,digest,result["status"]))
+
+    def status(self,key,version):
+        self.store.get(key)
+        with self.store.connection() as db:
+            row=db.execute("SELECT digest FROM releases WHERE agent=? AND version=?",(key,version)).fetchone()
+        if not row:
+            raise ApiError(404,"该版本尚无正式推送记录")
+        result=self.production.call("GET","releases/"+key+"/"+version)
+        self.record_status(key,version,row["digest"],result)
+        return result

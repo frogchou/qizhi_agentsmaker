@@ -1,0 +1,51 @@
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const {mkdtemp,rm}=require('node:fs/promises');
+const {tmpdir}=require('node:os');
+const {join}=require('node:path');
+const {seal,compile,readSnapshot,executableSnapshot}=require('../packages/assembled-agent/src/package.ts');
+const {CodexCliRunner}=require('../packages/codex-runtime/src/index.ts');
+const {mergeWorkspace,authoringWorkspace}=require('../workspace.ts');
+
+test('the standalone compiler seals a candidate for the runtime installed on the target',async()=>{
+  const previous=process.env.MG_ASSEMBLY_IMAGE;
+  process.env.MG_ASSEMBLY_IMAGE='sha256:'+'a'.repeat(64);
+  const dir=await mkdtemp(join(tmpdir(),'studio-seal-'));
+  try {
+    const config={agentId:'text-check',version:'1.2.0',displayName:'文本核对',capability:'text.check',
+      workflow:'检查文字',description:'文本核对',criteria:['返回结果'],skills:[],mcpTools:[],datasetIds:[],capabilities:[]};
+    const source='export function run(job){return {kind:"finish",output:{answer:job.input.brief}}}';
+    config.useRuntimeNative=true;
+    const generated={source,nativeInstructions:'阅读用户资料后核对事实。',inputFields:[],resultFields:[{name:'answer',type:'string',description:'结果'}],cases:[]};
+    const dest=join(dir,'candidate');
+    const sealed=await seal(dest,config,{skills:[],mcpTools:[]},generated,compile(source));
+    const snapshot=await executableSnapshot(dest,sealed.packageDigest);
+    assert.deepEqual(snapshot.config,config);
+    const previousBase={digest:sealed.packageDigest,path:dest};
+    const {workspace}=await authoringWorkspace(config.agentId,[{path:'spec.md',content:'来自当前草稿'}],previousBase);
+    assert.equal(workspace.baseCandidateId,sealed.packageDigest);
+    assert.equal(workspace.files.find(f=>f.path==='agent/src/business.ts').content,source);
+    assert.equal(workspace.files.find(f=>f.path==='agent/native-instructions.md').content,generated.nativeInstructions);
+    assert.equal(workspace.files.find(f=>f.path==='inputs/spec.md').content,'来自当前草稿');
+    assert.equal(workspace.files.some(f=>f.path.includes('resources.lock')||f.path.includes('dist/business')),false);
+    await assert.rejects(authoringWorkspace('other-agent',[],previousBase),/不属于/);
+    assert.match((await readSnapshot(dest,sealed.packageDigest)).get('agent.yaml').toString(),/\/qizhi\/runtime\/packages\/assembled-agent\/src\/main.ts/);
+    assert.equal(typeof CodexCliRunner,'function');
+  } finally {
+    if(previous===undefined)delete process.env.MG_ASSEMBLY_IMAGE;
+    else process.env.MG_ASSEMBLY_IMAGE=previous;
+    await rm(dir,{recursive:true,force:true});
+  }
+});
+
+test('workspace merges UTF-8 text with the project file policy and rejects collisions',()=>{
+  const {files,skipped}=mergeWorkspace([],[
+    {path:'business/notes.md',content:'核对'}, {path:'.env',content:'local'},
+    {path:'credentials.md',content:'password = secret-fixture-string'}, {path:'dependencies.zip',content:'binary'}]);
+  assert.deepEqual(files.map(x=>[x.path,x.bytes]),[['business/notes.md',6]]);
+  assert.equal(skipped.length,3);
+  assert.equal(mergeWorkspace(files,[{path:'business/notes.md',content:'升级'}]).files[0].content,'升级');
+  assert.throws(()=>mergeWorkspace(files,[{path:'Business/other.md',content:'a'}]),/重名/);
+  assert.throws(()=>mergeWorkspace(files,[{path:'../other.md',content:'a'}]),/路径/);
+  assert.throws(()=>mergeWorkspace([],Array.from({length:33},(_,i)=>({path:i+'.md',content:'a'}))),/32/);
+});
