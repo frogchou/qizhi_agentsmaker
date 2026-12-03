@@ -71,3 +71,8 @@ MCP 的 `outputSchema` 描述标准回执的 `value.structuredContent`。目录�
 3. 向正式中台提交同一候选及回执，得到 pending_review。工厂处理审核、自检、上线、下线及删除。重试正式推送可以取回原回执。装配服务不具备代替管理员审批的权限。
 
 联调时先在工厂确认目标节点运行环境和已启用资源，再用一个新的试跑编号提交已知候选。验收重点是：测试中的包摘要、送审摘要、正式状态接口返回的摘要三者相同。
+### 已生成版本的文件
+
+使用装配平台 Key 调用 `GET /v1/assembly/agents/{agentId}/candidates/{packageDigest}/files`。服务检查项目归属和封存摘要，返回 `packageDigest`、`files[]`。每项含 `index`、相对路径 `path`、字节数 `bytes`、文件摘要 `sha256` 及是否为 UTF-8 文本的 `text`。
+
+在同一地址追加 `/{index}` 读取文件元数据、首页 `content` 和总页数 `pages`。追加 `/{index}/pages/{page}` 可按页读取，每页最多 32768 个 Unicode 字符，页码从 0 开始。二进制文件返回 `content: null`。编号只对指定包有效。查看文件不运行候选代码。

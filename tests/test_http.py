@@ -9,6 +9,7 @@ from pathlib import Path
 
 from server import Handler
 from studio import Store, Studio
+from unittest.mock import patch
 
 
 class HttpTests(unittest.TestCase):
@@ -52,6 +53,25 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.request("POST","agents/test-agent/releases",{"trialId":"unrelated"})[0],404)
         self.assertEqual(self.request("DELETE","agents/test-agent")[0],200)
         self.assertEqual(self.request("GET","agents")[1]["items"],[])
+
+    def test_file_preview_requires_owned_snapshot_and_numeric_index(self):
+        agent="file-preview"
+        studio=self.http.studio
+        digest="b"*64
+        self.request("POST","agents",{"agentId":agent,"displayName":"文件目录","version":"1.0.0"})
+        with studio.store.connection(True) as db:
+            db.execute("INSERT INTO candidates VALUES(?,?,?,?)",(digest,agent,"1.0.0","文件目录"))
+        path="agents/"+agent+"/candidates/"+digest+"/files"
+        with patch("studio.engine",return_value={"packageDigest":digest,"files":[]}) as read:
+            self.assertEqual(self.request("GET",path,token="invalid")[0],401)
+            self.assertEqual(self.request("GET",path.replace(digest,"c"*64))[0],404)
+            self.assertEqual(self.request("GET",path+"/invalid")[0],400)
+            read.assert_not_called()
+            self.assertEqual(self.request("GET",path)[0],200)
+            self.assertIsNone(read.call_args.args[0]["index"])
+            self.assertEqual(self.request("GET",path+"/2/pages/1")[0],200)
+            self.assertEqual(read.call_args.args[0]["page"],1)
+        self.request("DELETE","agents/"+agent)
 
     def test_workspace_http_freezes_operation_inputs_and_detects_stale_edits(self):
         agent="workspace-example"

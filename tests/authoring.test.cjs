@@ -31,6 +31,13 @@ test('the standalone compiler seals a candidate for the runtime installed on the
     await assert.rejects(authoringWorkspace('other-agent',[],previousBase),/不属于/);
     assert.match((await readSnapshot(dest,sealed.packageDigest)).get('agent.yaml').toString(),/\/qizhi\/runtime\/packages\/assembled-agent\/src\/main.ts/);
     assert.equal(typeof CodexCliRunner,'function');
+    const inspect=(index,page)=>JSON.parse(require('node:child_process').execFileSync(process.execPath,
+      ['--import','tsx','engine.ts'],{input:JSON.stringify({action:'inspectPackage',path:dest,digest:sealed.packageDigest,index,page})}));
+    const listing=inspect(null,0);
+    const entry=listing.files.find(f=>f.path==='src/business.ts');
+    assert.equal(inspect(entry.index,0).content,source);
+    assert.equal(listing.files.some(f=>f.path==='seal.json'),true);
+    assert.equal(inspect(entry.index,100).missing,true);
   } finally {
     if(previous===undefined)delete process.env.MG_ASSEMBLY_IMAGE;
     else process.env.MG_ASSEMBLY_IMAGE=previous;

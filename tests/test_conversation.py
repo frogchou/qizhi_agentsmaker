@@ -80,7 +80,7 @@ class ConversationTests(unittest.TestCase):
         finally:
             conn.close()
 
-    def engine(self,data):
+    def engine(self,data,on_progress=None):
         self.calls.append(data)
         if data["action"]=="generate":
             candidate=Path(data["path"])
@@ -185,7 +185,7 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(self.studio.contract()["options"]["capabilities"][0]["availability"],
                          {"test":False,"production":True,"conflict":True})
         self.studio.test.capabilities=[]
-        def propose(data):
+        def propose(data,on_progress=None):
             if data["action"]=="generate":
                 self.assertEqual(data["config"]["capabilities"],["knowledge.retrieve"])
                 self.assertEqual(data["config"]["datasetIds"],["kb"])

@@ -112,6 +112,12 @@ class Handler(BaseHTTPRequestHandler):
                 return studio.store.operation(op)
             case ("POST",["agents",key,"candidates"]):
                 return studio.import_candidate(key,data)
+            case ("GET",["agents",key,"candidates",digest,"files"]):
+                return studio.inspect_package(key,digest)
+            case ("GET",["agents",key,"candidates",digest,"files",entry]):
+                return studio.inspect_package(key,digest,entry)
+            case ("GET",["agents",key,"candidates",digest,"files",entry,"pages",page]):
+                return studio.inspect_package(key,digest,entry,page)
             case ("POST",["agents",key,"trials"]):
                 return studio.start_trial(key,data)
             case ("POST",["agents",key,"releases"]):

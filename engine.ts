@@ -1,4 +1,6 @@
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { appendFileSync } from 'node:fs';
 import { proposeConfig, generateCandidate } from './packages/assembled-agent/src/generator.js';
 import { readSnapshot } from './packages/assembled-agent/src/package.js';
 import { runAssertions } from './packages/assembled-agent/src/examples.js';
@@ -54,6 +56,32 @@ async function main(){
   for await(const chunk of process.stdin) buffers.push(Buffer.from(chunk));
   const input=JSON.parse(Buffer.concat(buffers).toString('utf8'));
   const workspacePath=input.work;
+  const onProgress=input.progressFile ? (message:string)=>{
+    const safe=message.split(/未通过。|需要重建业务源码。/u)[0];
+    appendFileSync(input.progressFile,JSON.stringify(safe.slice(0,200))+'\n');
+  } : undefined;
+  if(input.action==='inspectPackage') {
+    const snapshot=await readSnapshot(input.path,input.digest,true);
+    const entries=[...snapshot.keys()].sort();
+    const metadata=(path:string,index:number)=>{
+      const bytes=snapshot.get(path)!;
+      let text=!bytes.includes(0);
+      if(text) try { new TextDecoder('utf-8',{fatal:true}).decode(bytes); } catch { text=false; }
+      return {path,index,bytes:bytes.length,text,sha256:createHash('sha256').update(bytes).digest('hex')};
+    };
+    if(input.index===null) return {packageDigest:input.digest,files:entries.map(metadata)};
+    const path=entries[input.index];
+    if(!path) return {missing:true};
+    const file=metadata(path,input.index);
+    const content=file.text?snapshot.get(path)!.toString('utf8'):null;
+    const characters=content===null?[]:Array.from(content);
+    const pageSize=32768;
+    const pages=Math.max(1,Math.ceil(characters.length/pageSize));
+    const page=input.page??0;
+    if(page>=pages)return {missing:true};
+    return {packageDigest:input.digest,...file,page,pages,
+      content:content===null?null:characters.slice(page*pageSize,(page+1)*pageSize).join('')};
+  }
   if(input.action==='verify') {
     const snapshot=await readSnapshot(input.path,input.digest);
     return JSON.parse(snapshot.get('assembly.json')!.toString('utf8'));
@@ -76,7 +104,7 @@ async function main(){
       version:project.version,displayName:project.displayName,description};
     const options={...dialogueCatalog(input.options,config,input.messages??[]),platformContract:input.platformRules};
     return proposeConfig({description,messages:input.messages,pendingRequirement:project.draft?.pendingRequirement??undefined,resourceOverrides:project.resourceOverrides,
-      config,options,bindingCatalog:input.options,workspacePath,workspace});
+      config,options,bindingCatalog:input.options,workspacePath,workspace,onProgress});
   }
   if(input.action!=='generate') throw new Error('未知装配操作');
   let previous:PreviousCandidate|undefined;
@@ -89,7 +117,8 @@ async function main(){
       feedback:input.instruction,assertions:[],findings:[]};
   }
   const sealed=await generateCandidate({workspacePath,workspace,config:input.config,packagePath:input.path,resources:input.resources,previous,
-    requestedChange:input.instruction,capabilityCatalog:input.options.capabilities,resourceOptions:input.options,nativeAvailable:input.options.runtimeNative?.available});
+    requestedChange:input.instruction,capabilityCatalog:input.options.capabilities,resourceOptions:input.options,nativeAvailable:input.options.runtimeNative?.available,onProgress});
+  onProgress?.('正在复跑封存版本的固定用例');
   const report=await runAssertions({packagePath:input.path,expectedDigest:sealed.packageDigest,workspacePath:join(workspacePath,'checks'),resourceOptions:input.options});
   const failed=report.filter(row=>row.required&&!row.passed);
   if(failed.length) throw new Error('固定用例未通过：'+failed.map(row=>row.name).join('、'));

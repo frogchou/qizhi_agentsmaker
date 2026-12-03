@@ -212,7 +212,7 @@ async function scan(root:string,dir:string,found:string[],allowed:readonly strin
   }
 }
 /** Verification and execution use the very same read buffers, avoiding a verify-then-reopen race. */
-export async function readSnapshot(packagePath:string,expectedDigest?:string) {
+export async function readSnapshot(packagePath:string,expectedDigest?:string,includeSeal=false) {
   const root = await canonicalDirectory(packagePath);
   const build=await readRegular(root,'build.json',maxSnapshot);
   const scripts=scriptManifest(JSON.parse(build.toString('utf8')));
@@ -220,7 +220,8 @@ export async function readSnapshot(packagePath:string,expectedDigest?:string) {
   const found:string[]=[];
   await scan(root,'',found,packageFiles);
   if (found.length!==packageFiles.length+1) throw new Error('候选快照不完整。');
-  const seal = JSON.parse((await readRegular(root,'seal.json',256)).toString('utf8'));
+  const sealBytes = await readRegular(root,'seal.json',256);
+  const seal = JSON.parse(sealBytes.toString('utf8'));
   if (!seal || typeof seal.packageDigest!=='string' || !/^[a-f0-9]{64}$/.test(seal.packageDigest) ||
     Object.keys(seal).length!==1 || expectedDigest!==undefined && expectedDigest!==seal.packageDigest) throw new Error('候选封存摘要与指定版本不一致。');
   const contents=new Map<string,Buffer>();
@@ -232,6 +233,7 @@ export async function readSnapshot(packagePath:string,expectedDigest?:string) {
   }
   if (digestFiles(contents)!==seal.packageDigest) throw new Error('候选快照内容或文件名与已核准的摘要不一致。');
   for(const {path,sha256} of scripts) if(hash(contents.get(path)!)!==sha256) throw new Error('封存清单中的脚本摘要与实际文件不一致。');
+  if(includeSeal) contents.set('seal.json',sealBytes);
   return contents;
 }
 export async function verifyCandidate(packagePath:string,expectedDigest:string):Promise<void> {

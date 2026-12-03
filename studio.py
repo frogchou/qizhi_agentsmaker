@@ -4,6 +4,8 @@ import json
 import os
 import hashlib
 import subprocess
+import signal
+import time
 import tempfile
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -18,17 +20,52 @@ from unpack import unpack_bytes
 ROOT = Path(__file__).resolve().parent
 
 
-def engine(data):
+def engine(data,on_progress=None):
     # The authoring subprocess receives Codex's own login environment and no HTTP service keys.
     env = {k:v for k,v in os.environ.items() if not k.startswith("STUDIO_") and k != "MG_ASSEMBLY_PLATFORM_PROMOTION_KEY"}
     build = data.get("build")
     if build:
         env["MG_ASSEMBLY_IMAGE"] = build["image"]
-    result = subprocess.run(["node","--import","tsx",str(ROOT/"engine.ts")],cwd=ROOT,env=env,
-                            input=json.dumps(data).encode(),capture_output=True)
-    if result.returncode:
-        raise ApiError(422,result.stderr.decode("utf-8","replace").strip()[-1500:] or "本地装配引擎失败")
-    return json.loads(result.stdout)
+    command=["node","--import","tsx",str(ROOT/"engine.ts")]
+    if on_progress is None:
+        result=subprocess.run(command,cwd=ROOT,env=env,input=json.dumps(data).encode(),capture_output=True,timeout=180)
+        if result.returncode:
+            raise ApiError(422,result.stderr.decode("utf-8","replace").strip()[-1500:] or "本地装配引擎失败")
+        return json.loads(result.stdout)
+    progress=Path(data["work"])/"engine-progress.jsonl"
+    progress.write_text("",encoding="utf-8")
+    with tempfile.TemporaryFile() as stdin,tempfile.TemporaryFile() as out,tempfile.TemporaryFile() as err,progress.open("rb") as events:
+        stdin.write(json.dumps({**data,"progressFile":str(progress)}).encode())
+        stdin.seek(0)
+        proc=subprocess.Popen(command,cwd=ROOT,env=env,stdin=stdin,stdout=out,stderr=err,start_new_session=os.name=="posix")
+        last_event=time.monotonic()
+        try:
+            while True:
+                finished=proc.poll() is not None
+                while True:
+                    start=events.tell()
+                    line=events.readline()
+                    if not line.endswith(b"\n"):
+                        events.seek(start)
+                        break
+                    on_progress(json.loads(line))
+                    last_event=time.monotonic()
+                if finished: break
+                if time.monotonic()-last_event>900:
+                    raise ApiError(504,"装配引擎连续 15 分钟没有进度，任务已结束。保留的草稿可重新生成。")
+                time.sleep(0.5)
+        finally:
+            if proc.poll() is None:
+                if os.name=="posix":
+                    try: os.killpg(proc.pid,signal.SIGKILL)
+                    except ProcessLookupError: pass
+                else: proc.kill()
+                proc.wait()
+        if proc.returncode:
+            err.seek(max(0,err.tell()-6000))
+            raise ApiError(422,err.read().decode("utf-8","replace").strip()[-1500:] or "本地装配引擎失败")
+        out.seek(0)
+        return json.load(out)
 
 
 class Studio:
@@ -191,7 +228,7 @@ class Studio:
                 else:
                     self._progress(op,"running","本机 Codex 正在阅读本轮对话与草稿")
                     proposal=engine({"action":"propose","work":tmp,"project":project,"messages":messages,"options":contract["options"],
-                                     "platformRules":{key:contract.get(key) for key in ("agentRules","transactions")},**context})
+                                     "platformRules":{key:contract.get(key) for key in ("agentRules","transactions")},**context},lambda msg:self._progress(op,"running",msg))
                     config=None
                     if proposal.get("kind")=="draft":
                         config={**proposal["config"], "agentId":project["agentId"],"version":project["version"],
@@ -221,7 +258,7 @@ class Studio:
                     raise ApiError(409,"已核对草稿的能力契约已改变，请重新核对草稿后再生成")
                 fixed_options=fixture_options(lock,contract["options"])
                 sealed=engine({"action":"generate","config":config,"build":build,"resources":lock,"work":tmp,"path":str(candidate),
-                               "instruction":project["instruction"],"options":contract["options"],**context})
+                               "instruction":project["instruction"],"options":contract["options"],**context},lambda msg:self._progress(op,"running",msg))
                 digest=sealed["packageDigest"]
                 with self.store.connection(True) as db:
                     self.save_candidate(db,candidate,project["agentId"],project["version"],project["displayName"],digest)
@@ -252,6 +289,16 @@ class Studio:
                     archive.write(path,path.relative_to(root).as_posix())
         return {"agentId":key,"version":row["version"],"packageDigest":digest,
                 "archiveBase64":base64.b64encode(output.getvalue()).decode("ascii")}
+
+    def inspect_package(self,key,digest,entry=None,page="0"):
+        self.store.candidate(key,digest)
+        if any(len(v)>6 or not v.isascii() or not v.isdecimal() for v in (entry,page) if v is not None):
+            raise ApiError(400,"文件编号无效")
+        result=engine({"action":"inspectPackage","path":str(self.candidate_dir(digest)),
+                       "digest":digest,"index":None if entry is None else int(entry),"page":int(page)})
+        if result.get("missing"):
+            raise ApiError(404,"该版本没有这个文件")
+        return result
 
     def start_trial(self,key,data):
         body={k:data[k] for k in ("requestId","trialMode","goal","input","inputIds") if k in data}
