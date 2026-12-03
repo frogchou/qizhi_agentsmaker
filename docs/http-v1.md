@@ -10,14 +10,15 @@
 |---|---|
 | GET /health | 认证并核对 service、apiVersion。 |
 | GET /contract | 通过指定的测试中台读取能力目录、装配规则、事务与运行时声明。 |
-| GET /agents、GET /agents/{id} | 列表返回 items，包含 agentId、displayName、description、当前开发 version、revision、config、latestOperationId、versions。历史候选由 packageDigest 标识。 |
-| POST /agents | JSON 含 agentId、displayName、description、version。 |
+| GET /agents、GET /agents/{id} | 列表返回 items，包含 agentId、displayName、description、当前开发 version、revision、config、latestOperationId、latestOperation、versions。详情还包含当前版本的 messages 和 draft。历史候选由 packageDigest 标识。 |
+| POST /agents | 至少提供 displayName。客户端可指定稳定的 agentId 和 version；缺省时服务分配机器标识并使用 1.0.0。description 可以暂时为空，在对话中逐步形成。 |
 | PATCH /agents/{id} | 修改 displayName、description、version、skills、mcpTools、datasetIds、capabilities 或 useRuntimeNative。携带 revision 可检测并发覆盖。 |
 | DELETE /agents/{id} | 归档本地编辑项目。正式中台状态及封存历史保留。 |
 | GET /agents/{id}/workspace | 返回 agentId、revision、basePackageDigest、files、sourceFiles 和 skipped。可用查询参数 basePackageDigest 查看本工程较早的封包。 |
 | POST /agents/{id}/workspace | 传 revision 和 files，每项为 {path,content}。路径相对于导入资料根目录，同名文件替换，未提交的文件保留。成功返回更新后的工作区。旧修订返回 409。 |
-| POST /agents/{id}/generate | 传 instruction，可选 basePackageDigest 选择本工程已有候选。默认使用入队时最新候选，异步返回 operationId、state。 |
-| GET /operations/{operationId} | 状态为 queued、running、completed 或 failed，含 message；完成时提供 packageDigest。需要补充要求时在同一项目继续提交说明。 |
+| POST /agents/{id}/messages | 传 message、requestId，可选 revision、basePackageDigest。异步返回 operationId、state。刷新详情即可恢复用户消息和完成后的助手答复。 |
+| POST /agents/{id}/generate | 对话客户端传 revision 和 requestId，确认当前可生成草稿。旧客户端继续传 instruction 以及可选 basePackageDigest，按原有单次工作说明流程生成。两者都返回 operationId、state。 |
+| GET /operations/{operationId} | 返回 operationId、kind（message 或 generate）、state、message 和 packageDigest。状态为 queued、running、completed 或 failed；工作阶段、答复或失败原因记录在 message。成功生成候选时返回摘要。 |
 | POST /agents/{id}/candidates | 导入已封存候选，传 packageDigest 和 archiveBase64，返回项目、版本和摘要。 |
 | POST /uploads | multipart 的 file 字段；返回 upload 对象。 |
 | POST /agents/{id}/trials | 传 packageDigest、requestId、goal，可选 trialMode、input、inputIds；返回 trialId、taskId 及状态。 |
@@ -27,6 +28,15 @@
 | POST /trials/{trialId}/accept | 提交 feedback、可选 reviewId，服务保存认可后的签名回执。 |
 | POST /agents/{id}/releases | 传 trialId。服务发送已测试 ZIP 和回执，响应含 status。 |
 | GET /agents/{id}/releases/{version} | 刷新正式中台登记状态，更新本地显示。 |
+
+### 多轮对话和确认生成
+
+1. 创建或打开一个项目。把第一条消息发送到 `POST /agents/{id}/messages`，例如 `{"message":"我想做一个按月汇总报价的助手","requestId":"chat-1","revision":1}`。平台保存用户原文，按当前版本的已讨论配置、待确认要求、候选源码和已导入工作资料调用本机 Codex。发送消息无需 Docker。
+2. 轮询 `GET /operations/{operationId}`。转为 `completed` 后重新读取项目。每条消息含 `role`、`content`、`operationId`、`version` 和 UTC `createdAt`。助手结果 `outcome` 可以是 `answer`（咨询）、`clarification`（澄清）、`partial`（已保存部分草稿与阻碍）或 `draft`（可核对的完整草稿）。回答助手的问题时，通过同一消息接口另发一轮。
+3. `draft` 返回 `state`、`config`、`question`、`pendingRequirement`、`basePackageDigest` 和 `canGenerate`。状态包含 `empty`、`clarification`、`partial`、`ready`、`stale`。待处理要求给出 `{requirement,reason}`。草稿就绪时可以向用户展示已商定的职责、流程和验收条件。用户确认后提交 `{"revision":当前修订号,"requestId":"generate-1"}`。服务直接用该轮草稿和所选基线生成候选并运行固定用例。企业资源权限沿用项目中显式保存的选择。
+4. 每个项目同时执行一个对话或生成作业。收到超时，用同一 `requestId` 及原始 JSON 参数重发可取回原操作；相同编号对应不同请求返回 409。生成确认必须带项目当前修订号。对于已失败或被服务重启中断的作业，用户可以刷新详情后用新编号继续。若作业期间另有编辑，助手回复标记 `stale`，较早草稿内容与当前编辑分别保留。
+
+当前开发版本的多轮消息按时间顺序保存在装配服务 SQLite；切换项目或关闭桌面后可以继续。已切换到其他目标版本的消息仍保存在原版本。模型接收本版本最近约 128 KiB 的对话，以及当前草稿与待确认要求。旧版 SQLite 打开时会增建对话记录，原有项目、生成记录、候选、试跑和回执继续可读。
 
 ### 装配时读取的工作区
 

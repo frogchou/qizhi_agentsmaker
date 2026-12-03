@@ -106,6 +106,8 @@ class Handler(BaseHTTPRequestHandler):
                 return studio.store.archive(key)
             case ("POST",["agents",key,"generate"]):
                 return studio.generate(key,data)
+            case ("POST",["agents",key,"messages"]):
+                return studio.message(key,data)
             case ("GET",["operations",op]):
                 return studio.store.operation(op)
             case ("POST",["agents",key,"candidates"]):
@@ -188,7 +190,7 @@ def main():
     store=Store(Path(os.getenv("STUDIO_DATA_DIR",str(Path(__file__).resolve().parent/"data"))))
     with exclusive(store.root), ThreadingHTTPServer((args.host,args.port),Handler) as http:
         with store.connection(True) as db:
-            db.execute("UPDATE operations SET state='failed',message='上次生成因服务重启中断，可以重新生成' WHERE state IN ('queued','running')")
+            db.execute("UPDATE operations SET state='failed',message='上次操作因服务重启中断，可以继续对话或重新生成' WHERE state IN ('queued','running')")
         http.studio=Studio(store)
         http.token_hash=hashlib.sha256(key.encode()).hexdigest()
         print(f"栖知装配平台已启动 {args.host}:{http.server_port}",flush=True)

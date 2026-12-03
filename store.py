@@ -1,9 +1,11 @@
 import json
+import hashlib
 import re
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
+import conversation
 
 
 class ApiError(Exception):
@@ -22,6 +24,13 @@ def string(data, field, limit, pattern=None):
     value = data.get(field)
     if not isinstance(value, str) or not value.strip() or len(value) > limit or pattern and not pattern.fullmatch(value):
         raise ApiError(400, f"{field} 格式无效")
+    return value.strip()
+
+
+def description(data):
+    value=data.get("description","")
+    if not isinstance(value,str) or len(value)>16000:
+        raise ApiError(400,"description 格式无效")
     return value.strip()
 
 
@@ -53,7 +62,7 @@ class Store:
                 CREATE TABLE IF NOT EXISTS authoring_cache (
                     target TEXT NOT NULL, lookup TEXT NOT NULL, payload TEXT NOT NULL,
                     PRIMARY KEY(target,lookup));
-            """)
+            """+conversation.SCHEMA)
 
     @contextmanager
     def connection(self, write=False):
@@ -61,8 +70,7 @@ class Store:
         db.row_factory = sqlite3.Row
         try:
             db.execute("PRAGMA foreign_keys=ON")
-            if write:
-                db.execute("BEGIN IMMEDIATE")
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield db
             db.commit()
         finally:
@@ -74,16 +82,21 @@ class Store:
             raise ApiError(404, "找不到这个装配项目")
         return row
 
-    def view(self, row, db):
+    def view(self, row, db, detail=False):
         candidates = db.execute("""
             SELECT c.version,c.digest AS packageDigest,
                 CASE WHEN r.digest IS NULL THEN 'candidate' ELSE 'pushed' END AS state,r.status AS releaseStatus,
                 (SELECT id FROM trials WHERE digest=c.digest ORDER BY rowid DESC LIMIT 1) AS trialId
             FROM candidates c LEFT JOIN releases r ON r.digest=c.digest WHERE c.agent=? ORDER BY c.rowid DESC""", (row["id"],))
-        op = db.execute("SELECT id FROM operations WHERE agent=? ORDER BY rowid DESC LIMIT 1", (row["id"],)).fetchone()
+        op = db.execute("""SELECT o.id AS operationId,coalesce(a.kind,'generate') kind,a.version,o.state,o.message
+                           FROM operations o LEFT JOIN authoring_actions a ON a.operation=o.id WHERE o.agent=?
+                           ORDER BY o.rowid DESC LIMIT 1""",(row["id"],)).fetchone()
+        extra = {"messages":conversation.transcript(db,row["id"],row["version"]),
+                 "draft":conversation.draft_view(db,row)} if detail else {}
         return {"agentId": row["id"], "version": row["version"], "displayName": row["name"], "description": row["description"],
                 "revision": row["revision"], "config": json.loads(row["config"]),
-                "latestOperationId": op[0] if op else None, "versions": [dict(c) for c in candidates]}
+                "latestOperationId": op[0] if op else None, "latestOperation":dict(op) if op else None,
+                "versions": [dict(c) for c in candidates],**extra}
 
     def list(self):
         with self.connection() as db:
@@ -91,16 +104,17 @@ class Store:
 
     def get(self, key):
         with self.connection() as db:
-            return self.view(self.agent(key, db), db)
+            return self.view(self.agent(key, db), db,True)
 
     def create(self, data):
-        key = string(data, "agentId", 96, ID)
+        identity={"agentId":"agent-"+uuid4().hex,"version":"1.0.0",**data}
+        key = string(identity, "agentId", 96, ID)
         with self.connection(True) as db:
             if db.execute("SELECT id FROM agents WHERE id=?", (key,)).fetchone():
                 raise ApiError(409, "该智能体标识已有开发记录")
             db.execute("INSERT INTO agents(id,name,version,description) VALUES(?,?,?,?)",
-                       (key, string(data, "displayName", 160), string(data, "version", 32, VERSION), string(data, "description", 16000)))
-            return self.view(self.agent(key, db), db)
+                       (key, string(data, "displayName", 160), string(identity, "version", 32, VERSION), description(data)))
+            return self.view(self.agent(key, db), db,True)
 
     def update(self, key, data):
         with self.connection(True) as db:
@@ -121,8 +135,8 @@ class Store:
                     raise ApiError(400, "运行时开关无效")
                 config["useRuntimeNative"] = data["useRuntimeNative"]
             db.execute("UPDATE agents SET name=?,version=?,description=?,config=?,revision=revision+1 WHERE id=?",
-                       (string(current,"displayName",160),string(current,"version",32,VERSION),string(current,"description",16000),json.dumps(config),key))
-            return self.view(self.agent(key, db), db)
+                       (string(current,"displayName",160),string(current,"version",32,VERSION),description(current),json.dumps(config),key))
+            return self.view(self.agent(key, db), db,True)
 
     def archive(self, key):
         with self.connection(True) as db:
@@ -132,10 +146,10 @@ class Store:
             db.execute("UPDATE agents SET archived=1 WHERE id=?", (key,))
             return {"archived": True}
 
-    def workspace_state(self, key, db, selected=None):
+    def workspace_state(self, key, db, selected=None, use_latest=True):
         agent = self.agent(key, db)
         if selected is None:
-            version = db.execute("SELECT digest FROM candidates WHERE agent=? ORDER BY rowid DESC LIMIT 1", (key,)).fetchone()
+            version = db.execute("SELECT digest FROM candidates WHERE agent=? ORDER BY rowid DESC LIMIT 1", (key,)).fetchone() if use_latest else None
         else:
             if not isinstance(selected, str) or not DIGEST.fullmatch(selected):
                 raise ApiError(400, "基线候选摘要无效")
@@ -157,30 +171,64 @@ class Store:
                 db.execute("UPDATE agents SET revision=revision+1 WHERE id=?", (key,))
             return self.workspace_state(key, db)
 
-    def enqueue(self, key, data):
-        instruction = string(data,"instruction",16000)
+    def enqueue(self, key, data, mode="legacy"):
+        kind="message" if mode=="message" else "generate"
+        fields={"message","requestId","revision","basePackageDigest"} if mode=="message" else {"instruction","requestId","revision","basePackageDigest"} if mode=="legacy" else {"revision","requestId"}
+        if set(data)-fields:
+            raise ApiError(400,"装配操作含有未知字段")
+        instruction = "" if mode=="confirm" else string(data,"message" if mode=="message" else "instruction",16000)
+        request_id=string(data,"requestId",160,re.compile(r"[A-Za-z0-9._:-]+")) if mode!="legacy" or "requestId" in data else None
+        if ("revision" in data or mode=="confirm") and (type(data.get("revision")) is not int or data["revision"]<1):
+            raise ApiError(400,"请提供有效的草稿修订号")
+        fingerprint=hashlib.sha256(json.dumps([mode,data],sort_keys=True,ensure_ascii=False).encode()).hexdigest()
         with self.connection(True) as db:
             row = self.agent(key,db)
+            if request_id:
+                existing=db.execute("SELECT operation,fingerprint FROM authoring_actions WHERE agent=? AND request_id=?",(key,request_id)).fetchone()
+                if existing:
+                    if existing["fingerprint"]!=fingerprint:
+                        raise ApiError(409,"请求编号已用于其他内容")
+                    return existing["operation"],None,None
+            if "revision" in data and data["revision"]!=row["revision"]:
+                raise ApiError(409,"草稿已更新，请刷新后重试")
+            project=self.view(row,db,True)
+            draft=project["draft"]
+            if mode=="confirm" and not draft["canGenerate"]:
+                raise ApiError(409,"请先完成本版本的装配对话并核对草稿")
+            if mode=="confirm":
+                instruction=draft.get("requestedChange") or project["description"]
+            selected=data.get("basePackageDigest",draft["basePackageDigest"] if mode!="legacy" else None)
+            workspace=self.workspace_state(key,db,selected,use_latest=mode!="confirm")
+            project["workspace"]=workspace
             op = str(uuid4())
             try:
                 db.execute("INSERT INTO operations(id,agent,revision,instruction,state) VALUES(?,?,?,?,'queued')",
-                           (op,key,row["revision"],instruction))
+                           (op,key,row["revision"]+int(mode=="message"),instruction))
             except sqlite3.IntegrityError as exc:
-                raise ApiError(409, "此智能体正在生成") from exc
-            history = db.execute("SELECT instruction,message FROM operations WHERE agent=? AND id<>? ORDER BY rowid DESC LIMIT 8",(key,op))
-            messages=[]
-            for h in reversed(history.fetchall()):
-                messages.extend([{"role":"user","content":h["instruction"]},{"role":"assistant","content":h["message"]}])
-            workspace=self.workspace_state(key,db,data.get("basePackageDigest"))
+                raise ApiError(409, "请等待此智能体正在进行的对话或生成") from exc
+            db.execute("INSERT INTO authoring_actions VALUES(?,?,?,?,?,?)",(op,key,row["version"],kind,request_id,fingerprint))
             db.execute("INSERT INTO operation_workspaces(operation,base_digest,files) VALUES(?,?,?)",
                        (op,workspace["basePackageDigest"],json.dumps(workspace["files"],ensure_ascii=False)))
-            project=self.view(row,db)
-            project["workspace"]=workspace
-            return op, project, messages+[{"role":"user","content":instruction}]
+            messages=[{"role":m["role"],"content":m["content"]} for m in project.pop("messages") if m.get("outcome")!="stale"]
+            if mode=="message":
+                db.execute("UPDATE agents SET revision=revision+1 WHERE id=?",(key,))
+                project["revision"]+=1
+                conversation.append(db,project,op,"user",instruction)
+            if mode=="legacy" and not messages:
+                history=db.execute("""SELECT o.instruction,o.message FROM operations o LEFT JOIN authoring_actions a ON a.operation=o.id
+                                      WHERE o.agent=? AND o.id<>? AND coalesce(a.kind,'generate')='generate'
+                                      AND (a.version=? OR a.version IS NULL) ORDER BY o.rowid DESC LIMIT 8""",(key,op,row["version"])).fetchall()
+                for h in reversed(history):
+                    messages.extend([{"role":"user","content":h["instruction"]},{"role":"assistant","content":h["message"]}])
+            if mode!="confirm":
+                messages.append({"role":"user","content":instruction})
+            project["instruction"]=instruction
+            return op,project,conversation.context_messages(messages)
 
     def operation(self, op):
         with self.connection() as db:
-            row = db.execute("SELECT id AS operationId,state,message,digest AS packageDigest FROM operations WHERE id=?",(op,)).fetchone()
+            row = db.execute("""SELECT o.id AS operationId,o.state,o.message,o.digest AS packageDigest,coalesce(a.kind,'generate') kind
+                                FROM operations o LEFT JOIN authoring_actions a ON a.operation=o.id WHERE o.id=?""",(op,)).fetchone()
             if not row:
                 raise ApiError(404,"找不到生成记录")
             return dict(row)

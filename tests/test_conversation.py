@@ -1,0 +1,154 @@
+import hashlib
+import http.client
+import json
+import sqlite3
+import tempfile
+import threading
+import unittest
+from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+from server import Handler
+from studio import Store, Studio
+
+
+class Queue:
+    def __init__(self):
+        self.jobs=[]
+
+    def submit(self,fn,*args):
+        self.jobs.append((fn,args))
+
+    def run(self):
+        fn,args=self.jobs.pop(0)
+        fn(*args)
+
+
+class MiddleFixture:
+    base="local"
+    token="test"
+
+    def call(self,method,route):
+        assert (method,route)==("GET","contract")
+        return {"role":"test","apiVersion":1,"options":{"capabilities":[]},"agentRules":{"build":{"image":"fixture"}}}
+
+
+class ConversationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name)
+        self.store=Store(self.root)
+        self.studio=Studio(self.store,MiddleFixture(),MiddleFixture())
+        self.studio.jobs.shutdown()
+        self.studio.jobs=Queue()
+        self.http=ThreadingHTTPServer(("127.0.0.1",0),Handler)
+        self.http.token_hash=hashlib.sha256(b"fixture").hexdigest()
+        self.http.studio=self.studio
+        thread=threading.Thread(target=self.http.serve_forever,daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(self.http.server_close)
+        self.addCleanup(self.http.shutdown)
+        self.calls=[]
+        mock=patch("studio.engine",self.engine);mock.start();self.addCleanup(mock.stop)
+        _,self.agent=self.http_call("POST","agents",{"agentId":"reporter","displayName":"报告"})
+        self.url="agents/reporter"
+
+    def http_call(self,method,path,data=None):
+        conn=http.client.HTTPConnection("127.0.0.1",self.http.server_port,timeout=10)
+        try:
+            conn.request(method,"/v1/assembly/"+path,None if data is None else json.dumps(data),
+                         {"Authorization":"Bearer fixture","Content-Type":"application/json"})
+            res=conn.getresponse()
+            return res.status,json.loads(res.read())
+        finally:
+            conn.close()
+
+    def engine(self,data):
+        self.calls.append(data)
+        if data["action"]=="generate":
+            Path(data["path"]).mkdir()
+            return {"packageDigest":"b"*64}
+        self.assertEqual(data["action"],"propose")
+        text=data["messages"][-1]["content"]
+        if text=="clarify":return {"kind":"clarification","question":"报告给谁？"}
+        if text=="block":return {"kind":"partial","basics":{"description":"制作报告"},"blocker":{"requirement":"指定输入","reason":"需要确认渠道"},"reply":"请选择。"}
+        if text=="ask":return {"kind":"answer","reply":"这是当前设计。"}
+        if text=="fail":raise RuntimeError("模型暂不可用")
+        return {"kind":"draft","config":{"workflow":"整理报告","description":"制作报告","criteria":["提供摘要"],"skills":["unauthorized"]},"reply":"请核对草稿。"}
+
+    def message(self,text,request):
+        return self.http_call("POST",self.url+"/messages",{"message":text,"requestId":request})
+
+    def detail(self):
+        return self.http_call("GET",self.url)[1]
+
+    def test_real_http_dialogue_persists_and_generation_only_consumes_reviewed_draft(self):
+        self.assertEqual(self.agent["description"],"")
+        self.assertEqual(self.agent["version"],"1.0.0")
+        _,received=self.message("clarify","r1")
+        self.assertEqual(received["state"],"queued")
+        self.assertEqual(self.detail()["messages"][0]["role"],"user")
+        self.assertEqual(self.detail()["latestOperation"]["kind"],"message")
+        self.studio.jobs.run()
+        status=self.http_call("GET","operations/"+received["operationId"])[1]
+        self.assertEqual((status["state"],status["kind"],status["packageDigest"]),("completed","message",None))
+        self.assertEqual(self.detail()["draft"]["question"],"报告给谁？")
+        _,op=self.message("block","r2");self.studio.jobs.run()
+        draft=self.detail()["draft"]
+        self.assertEqual((draft["state"],draft["pendingRequirement"]["requirement"]),("partial","指定输入"))
+        self.assertEqual(self.http_call("POST",self.url+"/generate",{"revision":self.detail()["revision"],"requestId":"premature"})[0],409)
+        self.message("use email","r3");self.studio.jobs.run()
+        self.assertEqual(self.calls[-1]["project"]["draft"]["pendingRequirement"],draft["pendingRequirement"])
+        self.assertEqual(len(self.calls[-1]["messages"]),5)
+        self.message("ask","r4");self.studio.jobs.run()
+        ready=self.detail();self.assertTrue(ready["draft"]["canGenerate"])
+        self.assertEqual(ready["draft"]["config"]["skills"],[])
+        self.assertEqual([m["outcome"] for m in ready["messages"] if m["role"]=="assistant"],["clarification","partial","draft","answer"])
+        self.assertEqual([x["action"] for x in self.calls],["propose"]*4)
+        self.assertEqual(Store(self.root).get("reporter")["messages"],ready["messages"])
+        data={"revision":ready["revision"],"requestId":"confirm1"}
+        received=self.http_call("POST",self.url+"/generate",data)[1]
+        self.assertEqual(self.http_call("POST",self.url+"/generate",data)[1],received)
+        self.studio.jobs.run()
+        self.assertEqual(self.calls[-1]["action"],"generate")
+        self.assertEqual(self.calls[-1]["config"],ready["draft"]["config"])
+        self.assertEqual(self.calls[-1]["instruction"],"use email")
+        self.assertEqual(self.http_call("POST",self.url+"/generate",data)[1],{**received,"state":"completed"})
+        self.assertEqual(len(self.detail()["versions"]),1)
+
+    def test_idempotency_concurrent_turns_stale_drafts_and_failures(self):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            replies=list(pool.map(lambda _:self.message("draft","same"),range(4)))
+        self.assertEqual(len({r[1]["operationId"] for r in replies}),1)
+        self.assertEqual(len(self.studio.jobs.jobs),1)
+        self.assertEqual(self.message("changed","same")[0],409)
+        self.assertEqual(self.message("next","new")[0],409)
+        self.http_call("PATCH",self.url,{"version":"2.0.0","description":""})
+        self.studio.jobs.run()
+        self.assertEqual(self.detail()["messages"],[])
+        self.http_call("PATCH",self.url,{"version":"1.0.0"})
+        self.assertEqual(self.detail()["messages"][-1]["outcome"],"stale")
+        _,bad=self.message("fail","retry1");self.studio.jobs.run()
+        self.assertEqual(self.http_call("GET","operations/"+bad["operationId"])[1]["state"],"failed")
+        self.message("draft","retry2");self.studio.jobs.run()
+        self.assertTrue(self.detail()["draft"]["canGenerate"])
+        self.assertEqual(self.http_call("POST",self.url+"/messages",{"message":"x","requestId":"stale","revision":1})[0],409)
+        self.assertEqual(self.http_call("PATCH",self.url,{"description":False})[0],400)
+
+    def test_legacy_instruction_generation_and_database_upgrade(self):
+        _,op=self.http_call("POST",self.url+"/generate",{"instruction":"make a report"})
+        self.studio.jobs.run()
+        self.assertEqual([x["action"] for x in self.calls],["propose","generate"])
+        self.assertEqual(self.http_call("GET","operations/"+op["operationId"])[1]["state"],"completed")
+        with closing(sqlite3.connect(self.root/"studio.sqlite")) as db:
+            for table in ("conversation_messages","authoring_drafts","authoring_actions"):
+                db.execute("DROP TABLE "+table)
+            db.commit()
+        reopened=Store(self.root)
+        self.assertEqual(reopened.operation(op["operationId"])["kind"],"generate")
+        self.assertEqual(reopened.get("reporter")["versions"][0]["packageDigest"],"b"*64)

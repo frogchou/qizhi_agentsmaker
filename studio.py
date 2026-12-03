@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from client import Middle
+import conversation
 from store import ApiError, DIGEST, SELECTIONS, Store, string
 from unpack import unpack_bytes
 
@@ -99,9 +100,26 @@ class Studio:
         return {"agentId":key,"version":config["version"],"packageDigest":digest,"state":"candidate"}
 
     def generate(self,key,data):
-        op,project,messages=self.store.enqueue(key,data)
-        self.jobs.submit(self._generate,op,project,messages)
+        return self._schedule(key,data,"legacy" if "instruction" in data else "confirm")
+
+    def message(self,key,data):
+        return self._schedule(key,data,"message")
+
+    def _schedule(self,key,data,mode):
+        op,project,messages=self.store.enqueue(key,data,mode)
+        if project is None:
+            result=self.store.operation(op)
+            return {"operationId":op,"state":result["state"]}
+        try:
+            self.jobs.submit(self._author,op,project,messages,mode)
+        except RuntimeError:
+            self._progress(op,"failed","服务暂不能接收作业，请稍后继续")
+            return {"operationId":op,"state":"failed"}
         return {"operationId":op,"state":"queued"}
+
+    def _progress(self,op,state,text):
+        with self.store.connection(True) as db:
+            db.execute("UPDATE operations SET state=?,message=? WHERE id=?",(state,text[:2000],op))
 
     def workspace(self,key,data=None,selected=None):
         with self.store.connection() as db:
@@ -122,14 +140,10 @@ class Studio:
         sources=engine({"action":"workspaceSources","agentId":key,"previous":{"digest":digest,"path":str(self.candidate_dir(digest))}}) if digest else []
         return {**state,"sourceFiles":sources,"skipped":skipped}
 
-    def _generate(self,op,project,messages):
+    def _author(self,op,project,messages,mode):
         try:
-            with self.store.connection(True) as db:
-                db.execute("UPDATE operations SET state='running' WHERE id=?",(op,))
+            self._progress(op,"running","正在读取当前测试中台的装配能力")
             contract=self.contract()
-            build=contract["agentRules"].get("build")
-            if not build:
-                raise ApiError(503,"测试中台尚未配置装配构建镜像")
             with tempfile.TemporaryDirectory(dir=self.store.root) as tmp:
                 work=Path(tmp)
                 candidate=work/"candidate"
@@ -137,31 +151,47 @@ class Studio:
                 digest=frozen["basePackageDigest"]
                 previous={"path":str(self.candidate_dir(digest)),"digest":digest} if digest else None
                 context={"materials":frozen["files"],"previous":previous}
-                proposal=engine({"action":"propose","work":tmp,"project":project,"messages":messages,"options":contract["options"],**context})
-                if proposal.get("kind")!="draft":
-                    message=proposal.get("question") or proposal.get("reply") or "请补充工作说明"
-                    if proposal.get("blocker"):
-                        message=proposal["blocker"]["reason"]+" "+message
-                    raise ApiError(422,message)
-                config={**proposal["config"], "agentId":project["agentId"],"version":project["version"],
-                        "displayName":project["displayName"],"useRuntimeNative":project["config"].get("useRuntimeNative",True),
-                        "acceptanceModel":"package_expectations"}
-                config.pop("nativeSkills",None)
-                for field in SELECTIONS:
-                    config[field]=project["config"].get(field,[])
+                if mode=="confirm":
+                    config=project["draft"]["config"]
+                else:
+                    self._progress(op,"running","本机 Codex 正在阅读本轮对话与草稿")
+                    proposal=engine({"action":"propose","work":tmp,"project":project,"messages":messages,"options":contract["options"],**context})
+                    config=None
+                    if proposal.get("kind")=="draft":
+                        config={**proposal["config"], "agentId":project["agentId"],"version":project["version"],
+                                "displayName":project["displayName"],"useRuntimeNative":project["config"].get("useRuntimeNative",True),
+                                "acceptanceModel":"package_expectations"}
+                        config.pop("nativeSkills",None)
+                        for field in SELECTIONS:
+                            config[field]=project["config"].get(field,[])
+                    if mode=="message":
+                        with self.store.connection(True) as db:
+                            conversation.finish_turn(db,op,project,proposal,config)
+                        return
+                    if config is None:
+                        message=proposal.get("question") or proposal.get("reply") or "请补充工作说明"
+                        if proposal.get("blocker"):
+                            message=proposal["blocker"]["reason"]+" "+message
+                        raise ApiError(422,message)
+                build=contract["agentRules"].get("build")
+                if not build:
+                    raise ApiError(503,"测试中台尚未配置装配构建镜像")
+                self._progress(op,"running","正在根据工作说明生成候选并运行固定用例")
                 lock=self.resource_lock(config)
                 sealed=engine({"action":"generate","config":config,"build":build,"resources":lock,"work":tmp,"path":str(candidate),
-                               "instruction":messages[-1]["content"],"options":contract["options"],**context})
+                               "instruction":project["instruction"],"options":contract["options"],**context})
                 digest=sealed["packageDigest"]
                 with self.store.connection(True) as db:
                     self.save_candidate(db,candidate,project["agentId"],project["version"],project["displayName"],digest)
-                    db.execute("UPDATE agents SET config=?,revision=revision+1 WHERE id=? AND revision=?",
+                    changed=db.execute("UPDATE agents SET config=?,revision=revision+1 WHERE id=? AND revision=?",
                                (json.dumps(config,ensure_ascii=False),project["agentId"],project["revision"]))
+                    if mode=="confirm" and changed.rowcount:
+                        db.execute("UPDATE authoring_drafts SET revision=revision+1 WHERE agent=? AND version=? AND revision=?",
+                                   (project["agentId"],project["version"],project["revision"]))
                     db.execute("UPDATE operations SET state='completed',message=?,digest=? WHERE id=?",
-                               (proposal.get("reply") or "候选已生成并通过固定用例",digest,op))
+                               ("候选已生成并通过固定用例" if mode=="confirm" else proposal.get("reply") or "候选已生成并通过固定用例",digest,op))
         except Exception as exc:
-            with self.store.connection(True) as db:
-                db.execute("UPDATE operations SET state='failed',message=? WHERE id=?",(str(exc)[:2000],op))
+            self._progress(op,"failed",str(exc))
 
     def package(self, key, digest):
         import io

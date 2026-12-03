@@ -24,9 +24,13 @@ async function main(){
   if(input.action==='propose') {
     const options={...input.options,capabilities:input.options.capabilities.map(
       ({id,label,description,effect,version}:Record<string,unknown>)=>({id,label,description,effect,version}))};
-    return proposeConfig({description:input.project.description,messages:input.messages,
-      config:{useRuntimeNative:true,...input.project.config,agentId:input.project.agentId,version:input.project.version,
-        displayName:input.project.displayName,description:input.project.description},options,workspacePath,workspace});
+    const project=input.project;
+    const description=project.description||input.messages?.filter((m:{role:string})=>m.role==='user').at(-1)?.content||'';
+    const choices=Object.fromEntries(['skills','mcpTools','capabilities','datasetIds','useRuntimeNative']
+      .filter(k=>Object.hasOwn(project.config??{},k)).map(k=>[k,project.config[k]]));
+    return proposeConfig({description,messages:input.messages,pendingRequirement:project.draft?.pendingRequirement??undefined,
+      config:{useRuntimeNative:true,...project.config,...project.draft?.config,...choices,agentId:project.agentId,version:project.version,
+        displayName:project.displayName,description},options,workspacePath,workspace});
   }
   if(input.action!=='generate') throw new Error('未知装配操作');
   let previous:PreviousCandidate|undefined;
