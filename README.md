@@ -32,7 +32,7 @@ python server.py
 
 - 修改装配对话和生成逻辑时，从 [generator.ts](packages/assembled-agent/src/generator.ts) 及 [engine.ts](engine.ts) 进入。模型只接收本草稿及选中的协议资料。装配运行时通过本机 Codex CLI 的只读会话生成候选。
 - 修改版本与推送流程时，从 [studio.py](studio.py) 和 [store.py](store.py) 进入。[client.py](client.py) 是连接中台的 HTTP 客户端。本项目安装与编译均可在单独克隆后完成。
-- 开发中的同一版本可以有多个候选摘要。正式送审时摘要和测试回执固定。桌面可以查看一个智能体的多个开发版本和各自的正式状态。
+- 开发中的同一版本可以有多个候选摘要。用户可直接对封存候选发起人工提审，也可凭认可回执提审。工厂保留送审摘要、提交方式及当时的测试依据。桌面可以查看一个智能体的多个开发版本和各自的正式状态。
 - 旧装配项目可从只读迁移快照导入，见[历史迁移说明](docs/legacy-migration.md)。存量生产数据须在实际环境先核对来源及摘要。
 - Node 侧执行 `npm run typecheck` 和 `npm test`。服务侧执行 `python -m unittest discover -s tests -p "test_*.py"`。运行 HTTP 测试的宿主需要允许本机回环连接。
 - `python local_check.py 智能体标识 候选摘要` 可在本机重跑已有包的固定用例。报告列出逐项结果，任一必需用例失败时返回非零退出码。
