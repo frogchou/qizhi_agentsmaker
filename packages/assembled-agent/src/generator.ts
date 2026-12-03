@@ -5,8 +5,8 @@ import { dirname, join } from 'node:path';
 import { CodexCliRunner, type CodexRunner } from '../../codex-runtime/src/index.js';
 import { nativeImageCapabilityDescription } from '../../codex-runtime/src/image-limits.js';
 import { checkMandatoryRuntimeRequest, checkRuntimeRequirements, runtimeInputQuestionIssue, RuntimeContractError } from './runtime-requirements.js';
-import { AssemblyInputBindings, checkAssemblyInputBindings, checkedAssistantAnswer } from './assembly-input-bindings.js';
-import { addressesPending, asksOnly, assemblyEdit, obsoleteWorkFileBlocker, partialProposal, pendingFromReason, requestLimitation, type PartialProposal, type PendingRequirement } from './partial-proposal.js';
+import { AssemblyInputBindings, checkAssemblyInputBindings, checkedAssistantAnswer, UnverifiedPlatformObjection } from './assembly-input-bindings.js';
+import { addressesPending, asksOnly, assemblyEdit, confirmedBasics, obsoleteWorkFileBlocker, partialProposal, pendingFromReason, requestLimitation, type PartialProposal, type PendingRequirement } from './partial-proposal.js';
 import { workOrderContractForAssembly } from '../../agent-protocol/src/work-order-capabilities.js';
 import { EvidenceSchema } from '../../agent-protocol/src/schemas.js';
 import { buildEnvironment, checkedConfig, checkedResources, compile, sdkText, seal } from './package.js';
@@ -36,7 +36,7 @@ function imageToolContext() {
   return '可用工具目录：仅当本工单实际使用原生图片组件时，以下执行边界才适用。'+capability+
     '工具目录不会为智能体增加业务验收标准。仅当本草稿已要求 PNG 精确尺寸时，用 artifact 断言读取实际成品（path=/artifacts/0，valueJson 编码 format="png" 和指定的 width、height）。其他工单沿用各自的标准。';
 }
-export type AssistantResponse = PartialProposal | {kind:'clarification';question:string} | {kind:'answer';reply:string} | {kind:'draft';config:AssemblyConfig;reply?:string};
+export type AssistantResponse = PartialProposal | {kind:'clarification';question:string;basics?:PartialProposal['basics']} | {kind:'answer';reply:string} | {kind:'draft';config:AssemblyConfig;reply?:string};
 const criterionChanges=Type.Array(Type.Object({previous:Type.String(),requestQuote:Type.String(),replacement:Type.Union([Type.String(),Type.Null()])},
   {additionalProperties:false}),{maxItems:128});
 const quotedText=Type.Union([Type.String({minLength:1,maxLength:4_000}),Type.Null()]);
@@ -238,6 +238,10 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
         if(editing&&pending)return partialProposal(request,basics,pending);
         const limitation=editing?requestLimitation(request):undefined;
         if(limitation)return partialProposal(request,basics,pending??pendingFromReason(limitation));
+        if(editing && error instanceof UnverifiedPlatformObjection) {
+          return {kind:'clarification',basics:confirmedBasics(request,basics),
+            question:'我还没从当前中台声明中核实这一步依赖哪项能力。你希望使用目录里的哪项资源，还是由智能体使用自身能力完成？'};
+        }
         if(error instanceof RuntimeContractError)return {kind:'answer',reply:'本轮未生成草稿。'+error.message};
         throw error;
       }

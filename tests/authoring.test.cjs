@@ -38,6 +38,31 @@ test('the standalone compiler seals a candidate for the runtime installed on the
   }
 });
 
+
+test('an unverified platform objection preserves the current brief for clarification',async()=>{
+  const {proposeConfig}=require('../packages/assembled-agent/src/generator.ts');
+  const workspacePath=await mkdtemp(join(tmpdir(),'studio-clarification-'));
+  const request='创建一个智能体，名称叫月报助手。主要负责整理月报。';
+  let calls=0;
+  const runner={run:async()=>{
+    calls++;
+    return {lastMessage:JSON.stringify({kind:'answer',config:null,question:null,
+      reply:'平台无法生成这个智能体。',platformBlockerQuote:null,inputBindings:[]})};
+  }};
+  try {
+    const result=await proposeConfig({description:request,messages:[{role:'user',content:request}],workspacePath,runner});
+    assert.equal(calls,2);
+    assert.equal(result.kind,'clarification');
+    assert.deepEqual(result.basics,{displayName:'月报助手',description:'整理月报'});
+    assert.ok(result.question);
+    assert.equal(result.blocker,undefined);
+    const consultation=await proposeConfig({description:'请解释上次的结果。',workspacePath,runner});
+    assert.equal(consultation.kind,'answer');
+  } finally {
+    await rm(workspacePath,{recursive:true,force:true});
+  }
+});
+
 test('workspace merges UTF-8 text with the project file policy and rejects collisions',()=>{
   const {files,skipped}=mergeWorkspace([],[
     {path:'business/notes.md',content:'核对'}, {path:'.env',content:'local'},

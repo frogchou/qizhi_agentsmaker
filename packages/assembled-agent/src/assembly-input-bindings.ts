@@ -50,6 +50,8 @@ export function checkAssemblyInputBindings(raw:unknown,scope:BindingScope,native
 
 /** For a refusal based on platform capability, the operator sees the checked platform fact.
  * A model-written explanation is not evidence for extra prerequisites. */
+export class UnverifiedPlatformObjection extends RuntimeContractError {}
+
 export function checkedAssistantAnswer(reply:string,quote:unknown,request:string,scope:BindingScope,nativeAvailable?:boolean,bindings?:unknown) {
   const platform=/中台|平台|接口|工具|资源目录|运行时|\b(?:platform|api|tool|runtime)\b/iu;
   const blocked=/(?:无法|不能|不可|未能|不支持|本轮未|暂未|尚未|因此未|无法继续).{0,14}(?:装配|组装|封装|封存|生成|创建|实现|执行|运行|完成)|(?:装配|生成|封装).{0,12}(?:受阻|被阻塞)|(?:必须新增|必须先提供|只能依赖).{0,25}(?:专用接口|专属接口)|\b(?:cannot|unable to) (?:assemble|build|generate|implement|run|execute)\b/iu;
@@ -74,5 +76,5 @@ export function checkedAssistantAnswer(reply:string,quote:unknown,request:string
       if(missing)return '本包当前未绑定用户指定的外部资源。使用该资源前需要在装配时确认相应授权。';
     }
   }
-  throw new RuntimeContractError('装配助手尚未将所述阻塞对应到用户明确要求的接口和中台的实际限制。请按当前授权的文件、脚本和运行能力重新整理；确有业务前提时说明具体依据。');
+  throw new UnverifiedPlatformObjection('装配助手尚未将所述阻塞对应到用户明确要求的接口和中台的实际限制。请按当前授权的文件、脚本和运行能力重新整理；确有业务前提时说明具体依据。');
 }

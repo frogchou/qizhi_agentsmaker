@@ -38,7 +38,7 @@ function safeExcerpt(value:unknown,request:string,max:number){
   if(text && text.length<=max && !/[\x00-\x1f]/u.test(text) && request.includes(text) &&
       !containsCredential('description.txt',text) && !/(?:密码|口令|令牌|密钥|私钥|token|password)\s*[:：=]\s*\S/iu.test(text))return text;
 }
-function confirmedBasics(request:string,raw:unknown){
+export function confirmedBasics(request:string,raw:unknown){
   const extracted=object(raw)?raw:{};
   const named=/(?:名称|名字)\s*(?:(?:叫(?:做)?|为|是|改为|改成)\s*[:：]?|[:：])\s*[“「"]?([^，,。；;！？!?\n”」"]{1,160})|(?:命名|更名|改名)为\s*[“「"]?([^，,。；;！？!?\n”」"]{1,160})/u.exec(request);
   const purpose=/(?:主要负责|职责(?:是|为)?\s*[:：]|主要用途(?:是|为)?\s*[:：])\s*([^，,。；;！？!?\n]{1,600})/u.exec(request);
