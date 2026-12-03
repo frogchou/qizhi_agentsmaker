@@ -56,6 +56,10 @@ test('an unverified platform objection preserves the current brief for clarifica
     assert.deepEqual(result.basics,{displayName:'月报助手',description:'整理月报'});
     assert.ok(result.question);
     assert.equal(result.blocker,undefined);
+    const resumed=await proposeConfig({description:request,messages:[{role:'user',content:request},
+      {role:'assistant',content:'本轮未生成草稿。'},{role:'user',content:'继续整理'}],workspacePath,runner});
+    assert.equal(resumed.kind,'clarification');
+    assert.deepEqual(resumed.basics,result.basics);
     const consultation=await proposeConfig({description:'请解释上次的结果。',workspacePath,runner});
     assert.equal(consultation.kind,'answer');
   } finally {

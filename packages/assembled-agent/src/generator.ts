@@ -135,6 +135,11 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
   const existing=Array.isArray(current.criteria)?current.criteria.filter((v):v is string=>typeof v==='string'):[];
   const latest=Array.isArray(messages)?messages.filter(object).findLast(m=>m.role==='user')?.content:undefined;
   const request=typeof latest==='string'?latest:input.description;
+  const continuation=/^(?:请|那就)?(?:继续(?:整理|装配|生成|之前的工作)?|重试|重新装配)[。！!]?$/u;
+  const priorTurn=continuation.test(request.trim()) && Array.isArray(messages)
+    ? messages.slice(0,-1).filter(object).findLast(m=>m.role==='user' && typeof m.content==='string' && !continuation.test(m.content.trim()))?.content
+    : undefined;
+  const resumedBrief=typeof priorTurn==='string' && assemblyEdit(priorTurn)?priorTurn:undefined;
   const {criterionPolicies:legacyPolicies,acceptanceModel:savedModel,...visibleConfig}=current;
   const userRequests=[input.description,...(Array.isArray(messages)?messages.filter(object).filter(m=>m.role==='user').map(m=>m.content).filter((v):v is string=>typeof v==='string'):[])];
   const resumeWorkFiles=obsoleteWorkFileBlocker(input.pendingRequirement,userRequests);
@@ -174,7 +179,7 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
       const response:unknown=JSON.parse(body);
       if (!object(response)) throw new Error('装配助手未返回工作说明。');
       if(object(response.partialBasics))basics=response.partialBasics;
-      const editing=assemblyEdit(request,object(basics)?basics.editQuote:undefined) ||
+      const editing=!!resumedBrief || assemblyEdit(request,object(basics)?basics.editQuote:undefined) ||
         !!resumeWorkFiles && /^(?:请|那就)?(?:继续|重试|重新装配|继续装配)/u.test(request.trim());
       const unresolved=pending&&!addressesPending(pending,response.pendingResolutionQuote,request)?pending:undefined;
       if((response.kind==='draft'||response.kind==='partial')&&asksOnly(request))
@@ -234,12 +239,12 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
       throw new Error('装配助手未返回有效的澄清或草稿。');
     } catch(error) {
       if (attempt===1) {
-        const editing=assemblyEdit(request,object(basics)?basics.editQuote:undefined);
+        const editing=!!resumedBrief || assemblyEdit(request,object(basics)?basics.editQuote:undefined);
         if(editing&&pending)return partialProposal(request,basics,pending);
         const limitation=editing?requestLimitation(request):undefined;
         if(limitation)return partialProposal(request,basics,pending??pendingFromReason(limitation));
         if(editing && error instanceof UnverifiedPlatformObjection) {
-          return {kind:'clarification',basics:confirmedBasics(request,basics),
+          return {kind:'clarification',basics:confirmedBasics(resumedBrief??request,basics),
             question:'我还没从当前中台声明中核实这一步依赖哪项能力。你希望使用目录里的哪项资源，还是由智能体使用自身能力完成？'};
         }
         if(error instanceof RuntimeContractError)return {kind:'answer',reply:'本轮未生成草稿。'+error.message};
