@@ -56,6 +56,10 @@
 
 新包的 `resources.lock.json` 使用 `{"format":"platform-resource-refs/v1","skills":[{"id":"guide","version":"1.0.0","digest":"<sha256>"}],"mcpTools":[]}`。知识库标识保存在 `assembly.json.datasetIds`。固定用例使用公开参数契约和预设回执。真实工单在目标中台按其授权解析引用，Skill 正文、账号和连接配置保存在其所属中台。旧版随包资源格式仍可读取。
 
+装配服务在本地 SQLite 按候选摘要保存固定用例使用的公开资源说明、MCP 工具名、调用效果和参数契约。`local_check.py` 离线复跑时先核对每一项资源版本和摘要。导入的引用包如果缺少本地记录，可使用同一对中台连接以前读取的匹配目录；两处都没有相应元数据时，命令列出缺失的引用。
+
+MCP 的 `outputSchema` 描述标准回执的 `value.structuredContent`。目录可为文本中封装 JSON 的工具另行公布 `resultContract:{encoding:"json-text",path:["content",0,"text"],schema:…}`，路径相对于 `job.reply.value`。新引用包的固定用例会核验成功回执中的路径、JSON 和字段。只读工具的真实和模拟用例均核验；外部写入工具的独立模拟适配器使用自己的返回形状。
+
 测试和正式中台分别提供 `GET /v1/assembly-platform/contract`。返回的 apiVersion、role、options、agentRules、transactions 是运行时读取的协议。当前版本化接口说明在中台仓库 `docs/runbooks/assembly-platform-http-v1.md`。装配仓库通过 HTTP 消费它，不读取中台的数据库、工作目录或源码。
 
 1. 创建草稿并核对资源引用。在本机使用 Codex 写业务逻辑，封存候选并检查固定用例。草稿可继续编辑，每个候选保留原摘要。

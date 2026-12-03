@@ -5,6 +5,7 @@ const {tmpdir}=require('node:os');
 const {join}=require('node:path');
 const {checkedResources,compile,executableSnapshot,readSnapshot,seal}=require('../packages/assembled-agent/src/package.ts');
 const {proposeConfig}=require('../packages/assembled-agent/src/generator.ts');
+const {runAssertions}=require('../packages/assembled-agent/src/examples.ts');
 const {skillBundleDigest}=require('../packages/codex-runtime/src/assembly-resources-skill.ts');
 
 const pin={id:'guide',version:'1.0.0',digest:'a'.repeat(64)};
@@ -12,7 +13,7 @@ const lookup={id:'lookup',version:'1.0.0',digest:'b'.repeat(64)};
 const config={agentId:'text-check',version:'1.0.0',displayName:'文本检查',capability:'text.check',description:'核对文字',workflow:'整理报告',
   criteria:[],skills:['guide@1.0.0'],mcpTools:['lookup@1.0.0'],datasetIds:[],capabilities:[]};
 const refs={format:'platform-resource-refs/v1',skills:[pin],mcpTools:[lookup]};
-const options={skills:[{id:'guide@1.0.0',description:'公开目录说明'}],mcpTools:[{id:'lookup@1.0.0',description:'核对文本',effect:'read',toolId:'text_lookup',
+const options={skills:[{id:'guide@1.0.0',digest:pin.digest,description:'公开目录说明'}],mcpTools:[{id:'lookup@1.0.0',digest:lookup.digest,description:'核对文本',effect:'read',toolId:'text_lookup',
   inputSchema:{type:'object',properties:{text:{type:'string'}}}}]};
 
 test('reference archive contains only exact public pins and fixture checks use public tool schemas',async()=>{
@@ -34,6 +35,8 @@ test('reference archive contains only exact public pins and fixture checks use p
     const snapshot=await executableSnapshot(path,packageDigest,options);
     assert.equal(snapshot.resources.mcpTools[0].effect,'read');
     assert.equal(snapshot.resources.mcpTools[0].toolId,'text_lookup');
+    await assert.rejects(executableSnapshot(path,packageDigest,{skills:options.skills}),/缺少此 MCP 引用/);
+    await assert.rejects(executableSnapshot(path,packageDigest,{...options,mcpTools:[{...options.mcpTools[0],digest:'f'.repeat(64)}]}),/缺少此 MCP 引用/);
     const old={skills:[{...pin,content:'旧版本随包正文',digest:skillBundleDigest('旧版本随包正文')}],mcpTools:[]};
     const oldDir=join(workspace,'legacy');
     const legacy=await seal(oldDir,{...config,mcpTools:[]},old,generated,compile(source));
@@ -65,4 +68,37 @@ test('a recommended public resource can be bound in the reviewed draft and relea
     assert.equal(withdrawn.kind,'partial');
     assert.equal(withdrawn.blocker.resource,'lookup@1.0.0');
   }finally{await rm(workspacePath,{recursive:true,force:true});}
+});
+
+test('read-tool fixtures follow the catalog result envelope and exact decoded fields in real and simulated mode',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'studio-catalog-receipt-'));
+  const before=process.env.MG_ASSEMBLY_IMAGE;
+  process.env.MG_ASSEMBLY_IMAGE='sha256:'+'a'.repeat(64);
+  const schema={type:'object',properties:{characterCount:{type:'integer',minimum:0}},required:['characterCount'],additionalProperties:false};
+  const catalog={...options,mcpTools:[{...options.mcpTools[0],resultContract:{encoding:'json-text',path:['content',0,'text'],schema}}]};
+  const envelope=data=>({content:[{type:'text',text:JSON.stringify(data)}]});
+  const fixture=(name,mode,value)=>({name,required:true,inputJson:'{"brief":"abc"}',files:[],replies:[{kind:'mcp',valueJson:JSON.stringify({mode,value})}],
+    expect:[{path:'/output/answer',operator:'equals',valueJson:'"done"'}]});
+  try{
+    const generated={source:'export function run(job){return {kind:"finish",output:{answer:"done"}}}',
+      inputFields:[],resultFields:[{name:'answer',type:'string',description:'结果'}],
+      cases:[fixture('valid','real',envelope({characterCount:3})),fixture('flat','simulated',{characterCount:3}),
+        fixture('renamed','real',envelope({chars:3})),fixture('invalid-json','simulated',{content:[{type:'text',text:'invalid'}]})]};
+    const path=join(dir,'candidate');
+    const {packageDigest}=await seal(path,config,refs,generated,compile(generated.source));
+    const isolated=async({job})=>job.reply?{kind:'finish',output:{answer:job.reply.id==='lookup'?'done':'unrecognized'}}:
+      {kind:'mcp',id:'lookup@1.0.0',input:{text:'abc'},state:{}};
+    const run=resourceOptions=>runAssertions({packagePath:path,expectedDigest:packageDigest,workspacePath:dir,isolated,resourceOptions});
+    const results=await run(catalog);
+    assert.deepEqual(results.map(row=>row.passed),[true,false,false,false]);
+    assert.match(results[1].message,/content\/0\/text/);
+    assert.match(results[2].message,/characterCount/);
+    assert.match(results[3].message,/JSON/);
+    assert.deepEqual((await run({...catalog,mcpTools:[{...catalog.mcpTools[0],effect:'external_write'}]})).map(row=>row.passed),
+      [true,true,false,true]);
+    assert.deepEqual((await run(options)).map(row=>row.passed),[true,true,true,true]);
+  }finally{
+    if(before===undefined)delete process.env.MG_ASSEMBLY_IMAGE;else process.env.MG_ASSEMBLY_IMAGE=before;
+    await rm(dir,{recursive:true,force:true});
+  }
 });

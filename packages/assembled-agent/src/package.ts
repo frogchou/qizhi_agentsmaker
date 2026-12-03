@@ -91,7 +91,7 @@ export function checkedConfig(value:unknown): AssemblyConfig {
   if (value.useRuntimeNative!==undefined && value.nativeSkills!==undefined) throw new Error('新版运行时开关和历史原生能力声明不能同时封存。');
   return value;
 }
-export function checkedResources(config:AssemblyConfig,lock:unknown,options?:PublicResourceOptions):AuthoringResources {
+function validatedResourceLock(config:AssemblyConfig,lock:unknown) {
   const refs=Value.Check(ReferenceLock,lock);
   if (!refs&&!Value.Check(ResourceLock,lock)) throw new Error('候选所选的资源版本或摘要无效。');
   if (!refs&&lock.skills.some(skill=>skillBundleDigest(skill.content,skill.files)!==skill.digest))
@@ -105,14 +105,26 @@ export function checkedResources(config:AssemblyConfig,lock:unknown,options?:Pub
     if (matched.includes(undefined) || new Set(matched).size!==bindings.length || matched.length!==bindings.length)
       throw new Error('候选资源与本修订的选择不匹配。');
   }
-  if(!refs)return lock;
+  return lock;
+}
+
+export function checkedResources(config:AssemblyConfig,raw:unknown,options?:PublicResourceOptions):AuthoringResources {
+  const lock=validatedResourceLock(config,raw);
+  if(!('format' in lock))return lock;
   // Offline fixtures operate on public catalogue metadata. Actual resource content is resolved by the target middle platform.
-  const skills=lock.skills.map(pin=>({...pin,content:options?.skills?.find(row=>row.id===pin.id+'@'+pin.version)?.description??''}));
+  const skills=lock.skills.map(pin=>{
+    const item=options?.skills?.find(row=>row.id===pin.id+'@'+pin.version&&row.digest===pin.digest);
+    if(!item)throw new Error('缺少此 Skill 引用的公开目录元数据：'+pin.id+'@'+pin.version+' ('+pin.digest+')');
+    return {...pin,content:item.description??''};
+  });
   const mcpTools=lock.mcpTools.map(pin=>{
-    const item=options?.mcpTools?.find(row=>row.id===pin.id+'@'+pin.version);
-    return {...pin,toolId:item?.toolId??pin.id,effect:item?.effect??'external_write',
-      ...(item?.simulationToolId&&{simulationToolId:item.simulationToolId}),...(item?.description&&{description:item.description}),
-      ...(item?.inputSchema&&{inputSchema:item.inputSchema}),...(item?.outputSchema&&{outputSchema:item.outputSchema})};
+    const item=options?.mcpTools?.find(row=>row.id===pin.id+'@'+pin.version&&row.digest===pin.digest);
+    if(!item?.toolId||!item.effect||!['read','simulate','external_write'].includes(item.effect))
+      throw new Error('缺少此 MCP 引用的公开工具名、调用效果或匹配的摘要：'+pin.id+'@'+pin.version+' ('+pin.digest+')');
+    return {...pin,toolId:item.toolId,effect:item.effect,
+      ...(item.simulationToolId&&{simulationToolId:item.simulationToolId}),...(item.description&&{description:item.description}),
+      ...(item.inputSchema&&{inputSchema:item.inputSchema}),...(item.outputSchema&&{outputSchema:item.outputSchema}),
+      ...(item.resultContract&&{resultContract:item.resultContract})};
   });
   return {references:lock,skills,mcpTools};
 }
@@ -155,7 +167,7 @@ export async function seal(packagePath:string,config:AssemblyConfig,resources:Au
   const scripts=checkedScripts(generated.scripts??[],config.bundledScriptPaths);
   const packageFiles=[...files,...scripts.map(s=>s.path)];
   const wireResources='references' in resources&&resources.references?resources.references:resources;
-  checkedResources(config,wireResources);
+  validatedResourceLock(config,wireResources);
   const contents:Record<string,string> = {'agent.yaml':stringify(manifest),'assembly.json':json(config),'resources.lock.json':json(wireResources),
     ...Object.fromEntries(scripts.map(s=>[s.path,s.content])),
     'build.json':json({...env,generator:'Codex CLI',target:'ES2022',language:'TypeScript',capabilityCatalog,generality,

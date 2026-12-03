@@ -1,7 +1,9 @@
 import hashlib
 import http.client
 import json
+import os
 import sqlite3
+import sys
 import tempfile
 import threading
 import unittest
@@ -12,6 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from server import Handler
+import local_check
 from studio import ApiError, Store, Studio
 
 
@@ -79,7 +82,10 @@ class ConversationTests(unittest.TestCase):
     def engine(self,data):
         self.calls.append(data)
         if data["action"]=="generate":
-            Path(data["path"]).mkdir()
+            candidate=Path(data["path"])
+            candidate.mkdir()
+            (candidate/"resources.lock.json").write_text(json.dumps(data["resources"]),encoding="utf-8")
+            (candidate/"build.json").write_text(json.dumps(data["build"]),encoding="utf-8")
             return {"packageDigest":"b"*64}
         self.assertEqual(data["action"],"propose")
         text=data["messages"][-1]["content"]
@@ -97,7 +103,8 @@ class ConversationTests(unittest.TestCase):
                            "description":"正式指南","content":"must-not-leak","files":["secret"]}]
         formal["knowledge-bases"]=[{"id":"kb","available":True,"description":"资料","account":"must-not-leak"}]
         tool={"id":"lookup@1.0.0","resourceId":"lookup","version":"1.0.0","digest":"b"*64,"available":True,
-              "effect":"read","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}
+              "effect":"read","toolId":"text_lookup","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}},
+              "resultContract":{"encoding":"json-text","path":["content",0,"text"],"schema":{"type":"integer"}}}
         formal["mcp-tools"]=[tool]
         self.studio.test.catalog["mcp-tools"]=[{**tool,"digest":"c"*64}]
         options=self.http_call("GET","contract")[1]["options"]
@@ -105,6 +112,7 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(options["skills"][0]["availability"],{"test":False,"production":True})
         self.assertEqual(options["mcpTools"][0]["availability"],{"test":False,"production":True,"conflict":True})
         self.assertEqual(options["mcpTools"][0]["inputSchema"],tool["inputSchema"])
+        self.assertEqual(options["mcpTools"][0]["resultContract"],tool["resultContract"])
         self.studio.test.catalog["skills"]=ApiError(503,"目录暂不可用")
         unknown=self.http_call("GET","contract")[1]["options"]["skills"][0]["availability"]
         self.assertEqual(unknown,{"test":None,"production":True})
@@ -138,6 +146,22 @@ class ConversationTests(unittest.TestCase):
         self.studio.jobs.run()
         self.assertEqual(self.calls[-1]["resources"],{"format":"platform-resource-refs/v1","skills":[],
                          "mcpTools":[{"id":"lookup","version":"1.0.0","digest":"b"*64}]})
+        # Replay in a new Studio process without these test/production connection settings.
+        formal["mcp-tools"]=[{**tool,"effect":"external_write","digest":"f"*64}]
+        self.studio.contract()
+        with (
+            patch.dict(os.environ,{"STUDIO_DATA_DIR":str(self.root)}),
+            patch.object(sys,"argv",["local_check.py","reporter","b"*64]),
+            patch("local_check.engine",side_effect=[{},[]]) as replay,
+        ):
+            self.assertEqual(local_check.main(),0)
+            item=replay.call_args.args[0]["resourceOptions"]["mcpTools"][0]
+            self.assertEqual((item["effect"],item["digest"],item["inputSchema"]),("read","b"*64,tool["inputSchema"]))
+            self.assertEqual(item["resultContract"],tool["resultContract"])
+        with self.store.connection(True) as db:
+            db.execute("DELETE FROM authoring_cache WHERE lookup='fixed-resource-options/v1'")
+        with self.assertRaisesRegex(ApiError,"无法离线复跑"):
+            self.studio.offline_resource_options("b"*64,self.calls[-1]["resources"])
         other=self.http_call("POST","agents",{"agentId":"other","displayName":"其他项目"})[1]
         self.assertEqual(other["resourceOverrides"],{})
         self.http_call("PATCH",self.url,{"skills":None})

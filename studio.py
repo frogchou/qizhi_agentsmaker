@@ -11,7 +11,7 @@ from pathlib import Path
 
 from client import Middle
 import conversation
-from resource_catalog import apply_selection, merge_catalog, preserve_unknown_selections, read_catalog, resource_references
+from resource_catalog import FORMAT, apply_selection, fixture_options, merge_catalog, preserve_unknown_selections, read_catalog, resource_references
 from store import ApiError, DIGEST, SELECTIONS, Store, string
 from unpack import unpack_bytes
 
@@ -38,8 +38,11 @@ class Studio:
         self.production=production or Middle("production")
         self.jobs=ThreadPoolExecutor(max_workers=2,thread_name_prefix="assembly")
 
+    def catalog_target(self):
+        return hashlib.sha256(json.dumps([self.test.base,self.test.token,self.production.base,self.production.token]).encode()).hexdigest()
+
     def cached_authoring(self,lookup,fetch):
-        target=hashlib.sha256(json.dumps([self.test.base,self.test.token,self.production.base,self.production.token]).encode()).hexdigest()
+        target=self.catalog_target()
         if os.getenv("STUDIO_OFFLINE_AUTHORING")=="1":
             with self.store.connection() as db:
                 row=db.execute("SELECT payload FROM authoring_cache WHERE target=? AND lookup=?",(target,lookup)).fetchone()
@@ -92,6 +95,19 @@ class Studio:
         if not dest.is_dir():
             path.rename(dest)
         db.execute("INSERT OR IGNORE INTO candidates(digest,agent,version,name) VALUES(?,?,?,?)",(digest,key,version,name))
+
+    def offline_resource_options(self,digest,lock):
+        if lock.get("format")!=FORMAT or not (lock.get("skills") or lock.get("mcpTools")):
+            return {}
+        with self.store.connection() as db:
+            saved=db.execute("SELECT payload FROM authoring_cache WHERE target=? AND lookup='fixed-resource-options/v1'",
+                             ("candidate:"+digest,)).fetchone()
+            if saved:
+                return fixture_options(lock,json.loads(saved[0]))
+            # An imported or older candidate may match the most recent public directory fetched from this pair.
+            row=db.execute("SELECT payload FROM authoring_cache WHERE target=? AND lookup='resource-catalog-v1'",
+                           (self.catalog_target(),)).fetchone()
+            return fixture_options(lock,json.loads(row[0])["options"] if row else {})
 
     def import_candidate(self, key, data, expected_version=None):
         project=self.store.get(key)
@@ -200,11 +216,15 @@ class Studio:
                 lock=resource_references(config,contract["options"])
                 if mode=="confirm" and (reviewed:=project["draft"].get("resourceReferences")) is not None and reviewed!=lock:
                     raise ApiError(409,"已核对草稿的资源摘要已改变，请重新核对草稿后再生成")
+                fixed_options=fixture_options(lock,contract["options"])
                 sealed=engine({"action":"generate","config":config,"build":build,"resources":lock,"work":tmp,"path":str(candidate),
                                "instruction":project["instruction"],"options":contract["options"],**context})
                 digest=sealed["packageDigest"]
                 with self.store.connection(True) as db:
                     self.save_candidate(db,candidate,project["agentId"],project["version"],project["displayName"],digest)
+                    if lock["skills"] or lock["mcpTools"]:
+                        db.execute("INSERT OR IGNORE INTO authoring_cache(target,lookup,payload) VALUES(?,'fixed-resource-options/v1',?)",
+                                   ("candidate:"+digest,json.dumps(fixed_options,ensure_ascii=False)))
                     changed=db.execute("UPDATE agents SET config=?,revision=revision+1 WHERE id=? AND revision=?",
                                (json.dumps(config,ensure_ascii=False),project["agentId"],project["revision"]))
                     if changed.rowcount:

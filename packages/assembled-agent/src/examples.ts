@@ -2,6 +2,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { extname } from 'node:path';
 import { Value } from '@sinclair/typebox/value';
+import { toTypeBoxSchema } from '../../agent-protocol/src/capability-schema.js';
+import type { AuthoringResources } from './types.js';
 import type { Action, Job, NativeReply, Reply } from './sdk.js';
 import { collectedFileName, contentBytes, encoded, hash, fileName } from './files.js';
 import { Generated, object, type Example, type GeneratedAgency, type IsolatedTurn, type AssertionReport, type FixedRequestObservation, type Progress, type PublicResourceOptions } from './types.js';
@@ -95,6 +97,28 @@ function decisionSummary(action:Action,human=false):string {
   }
   return (human?actionLabels[action.kind]:action.kind)+'（'+detail.replace(/\s+/g,' ').slice(0,240)+'）';
 }
+function checkMcpFixture(tool:AuthoringResources['mcpTools'][number],result:unknown){
+  const label='MCP '+tool.id+'@'+tool.version+' 的固定回执';
+  if(tool.outputSchema&&Object.keys(tool.outputSchema).length){
+    const value=object(result)?result.structuredContent:undefined;
+    checkContract(toTypeBoxSchema(tool.outputSchema),value,label+' value.structuredContent');
+  }
+  const contract=tool.resultContract;
+  if(!contract)return;
+  if(contract.encoding!=='json-text'||!Array.isArray(contract.path))
+    throw new Error(label+' 的公开结果契约格式无效');
+  let value=result;
+  for(const key of contract.path){
+    if(value===null||typeof value!=='object'||!Object.hasOwn(value,key)){value=undefined;break;}
+    value=(value as Record<string,unknown>)[key];
+  }
+  const path='value/'+contract.path.join('/');
+  if(typeof value!=='string')throw new Error(label+' '+path+' 应为包含 JSON 的文本');
+  let decoded:unknown;
+  try{decoded=JSON.parse(value);}catch{throw new Error(label+' '+path+' 包含无效 JSON');}
+  checkContract(toTypeBoxSchema(contract.schema),decoded,label+' '+path);
+}
+
 function fixtureReply(kind:string,value:unknown,action?:Action,pinnedToolId?:string):Reply {
   if(isTransactionKind(kind))return transactionFixtureReply(kind,value,action);
   if(isWorkFileKind(kind))return workFileFixtureReply(kind,value,action);
@@ -275,6 +299,12 @@ async function runExample(test:Example,snapshot:Awaited<ReturnType<typeof execut
     job.state='state' in action ? action.state??null : null;
     const pinnedTool=tool===undefined?undefined:snapshot.resources.mcpTools.find(t=>t.id===tool||t.id+'@'+t.version===tool);
     job.reply=fixtureReply(expected.kind,JSON.parse(expected.valueJson),action,pinnedTool?.id);
+    if(snapshot.resources.references&&pinnedTool&&job.reply.kind==='mcp'){
+      job.reply.id=pinnedTool.id;
+      if(job.reply.mode==='real'||job.reply.mode==='simulated'&&pinnedTool.effect!=='external_write'){
+        checkMcpFixture(pinnedTool,job.reply.value);
+      }
+    }
     if(traceRequests&&action.kind==='mcp'&&job.reply.kind==='mcp'&&pinnedTool)fixedRequests.push({token:action.id,provider:pinnedTool.toolId,
       inputSha256:hash(stableJson(action.input)),replyMode:job.reply.mode,replySha256:hash(expected.valueJson)});
     if (job.reply.kind==='runtime') issuedRefs.set(job.reply.artifacts[0].ref,{name:'source.png',mediaType:'image/png',bytes:fixturePng});

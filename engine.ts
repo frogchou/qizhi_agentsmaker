@@ -12,12 +12,12 @@ function dialogueCatalog(options:Record<string,any>,config:Record<string,any>,me
   for(const [category,field] of [['skills','skills'],['mcpTools','mcpTools'],['datasets','datasetIds'],['capabilities','capabilities']]){
     const selected=new Set(config[field]??[]);
     result[category]=(options[category]??[]).map((item:Record<string,any>)=>{
-      const {id,label,name,version,description,effect,available,availability,toolId,inputSchema,outputSchema}=item;
+      const {id,label,name,version,description,effect,available,availability,toolId,inputSchema,outputSchema,resultContract}=item;
       const request=messages.at(-1)?.content??'';
       const named=request.includes(id)||Boolean((label||name)&&request.includes(label||name));
       const text=typeof description==='string'&&!selected.has(id)&&!named&&description.length>320?description.slice(0,320)+'…':description;
       const row={id,label:label??name,version,description:text,effect,available,availability,
-        ...(category==='mcpTools'&&(selected.has(id)||named)&&{toolId,inputSchema,outputSchema})};
+        ...(category==='mcpTools'&&(selected.has(id)||named)&&{toolId,inputSchema,outputSchema,resultContract})};
       if(selected.has(id)||named)important.add(row);
       return row;
     });
@@ -35,8 +35,8 @@ function dialogueCatalog(options:Record<string,any>,config:Record<string,any>,me
     for(const {key,row} of rows){
       let compact=important.has(row)?row:{...row,description:typeof row.description==='string'?row.description.slice(0,80):undefined};
       if(important.has(row)&&bytes(compact)+1>remaining){
-        const {inputSchema,outputSchema,...summary}=row;
-        compact={...summary,schemasOmitted:Boolean(inputSchema||outputSchema)};
+        const {inputSchema,outputSchema,resultContract,...summary}=row;
+        compact={...summary,schemasOmitted:Boolean(inputSchema||outputSchema||resultContract)};
       }
       const cost=bytes(compact)+1;
       if(cost<=remaining){result[key].push(compact);remaining-=cost;}
@@ -57,7 +57,7 @@ async function main(){
     return JSON.parse(snapshot.get('assembly.json')!.toString('utf8'));
   }
   if(input.action==='check') {
-    return runAssertions({packagePath:input.path,expectedDigest:input.digest,workspacePath});
+    return runAssertions({packagePath:input.path,expectedDigest:input.digest,workspacePath,resourceOptions:input.resourceOptions});
   }
   if(input.action==='mergeWorkspace') return mergeWorkspace(input.current,input.files);
   const key=input.agentId??input.project?.agentId??input.config?.agentId;

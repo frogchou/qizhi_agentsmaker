@@ -17,7 +17,7 @@ def read_catalog(middle,contract):
             items = result.get("items")
             if not isinstance(items,list) or any(not isinstance(item,dict) or not isinstance(item.get("id"),str) for item in items):
                 raise ApiError(502,"中台的资源目录格式无效")
-            public = PUBLIC_FIELDS+(("toolId","simulationToolId","inputSchema","outputSchema") if field=="mcpTools" else ("fileCount",) if field=="skills" else ())
+            public = PUBLIC_FIELDS+(("toolId","simulationToolId","inputSchema","outputSchema","resultContract") if field=="mcpTools" else ("fileCount",) if field=="skills" else ())
             entries = {item["id"]:{key:item[key] for key in public if key in item} for item in items}
             connection = result.get("connection")
             if field=="datasets" and isinstance(connection,dict) and connection.get("status")=="unavailable":
@@ -103,10 +103,29 @@ def resource_references(config,options):
                     raise ApiError(409,f"{field} 资源缺少可验证的版本或摘要："+token)
                 pins.append({"id":name,"version":version,"digest":digest})
         if field in ("skills","mcpTools"):
-            if len(pins)>32:
-                raise ApiError(409,f"每个候选最多引用 32 项 {field} 资源")
+            if len(pins)>16:
+                raise ApiError(409,f"目标中台每个候选最多允许 16 项 {field} 资源")
             refs[field] = pins
     return refs
+
+
+def fixture_options(refs,options):
+    result={}
+    for category in ("skills","mcpTools"):
+        entries={item["id"]:item for item in options.get(category,[])}
+        result[category]=[]
+        for pin in refs[category]:
+            token=pin["id"]+"@"+pin["version"]
+            item=entries.get(token)
+            if not item or item.get("digest")!=pin["digest"]:
+                raise ApiError(409,f"无法离线复跑，缺少 {category} {token} 对应摘要 {pin['digest']} 的公开目录元数据")
+            keys=("id","digest","description")
+            if category=="mcpTools":
+                if not item.get("toolId") or item.get("effect") not in ("read","simulate","external_write"):
+                    raise ApiError(409,f"无法离线复跑，{token} 的公开目录元数据缺少工具名或调用效果")
+                keys+=("toolId","simulationToolId","effect","inputSchema","outputSchema","resultContract")
+            result[category].append({key:item[key] for key in keys if key in item})
+    return result
 
 
 def preserve_unknown_selections(project,options):
