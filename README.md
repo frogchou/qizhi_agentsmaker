@@ -13,6 +13,8 @@ npm ci
 python server.py
 ```
 
+需要对 PNG 做缩放或中文排版的固定用例，还需安装 Pillow 和楷体字体。可以通过 MG_ASSEMBLY_IMAGE_PYTHON 指定已安装 Pillow 的 Python，通过 MG_ASSEMBLY_KAI_FONT 指定字体文件。两个变量均为装配主机的本地配置。
+
 启动前向服务进程提供环境变量。Linux 可用 python3 运行下列 Python 命令。
 
 | 环境变量 | 用途 |
