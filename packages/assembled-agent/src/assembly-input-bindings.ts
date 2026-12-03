@@ -2,6 +2,7 @@ import { Type } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 import { workOrderCapabilities, type PlatformInputSource } from '../../agent-protocol/src/work-order-capabilities.js';
 import { checkRuntimeRequirements, quotedRuntimeLimitation, runtimeInputQuestionIssue, RuntimeContractError } from './runtime-requirements.js';
+import { object } from './types.js';
 
 const sources=workOrderCapabilities.inputs;
 export const AssemblyInputBindings=Type.Array(Type.Object({
@@ -14,23 +15,64 @@ export const AssemblyInputBindings=Type.Array(Type.Object({
 type BindingScope={useRuntimeNative?:unknown;workOrderScriptPaths?:unknown;skills?:unknown;mcpTools?:unknown;datasetIds?:unknown;capabilities?:unknown};
 
 function selectedResources(scope:BindingScope) {
-  return new Set([scope.skills,scope.mcpTools,scope.datasetIds,scope.capabilities].flatMap(value=>Array.isArray(value)?value:[]));
+  return new Set<string>([scope.skills,scope.mcpTools,scope.datasetIds,scope.capabilities].flatMap(value=>Array.isArray(value)?value:[]));
+}
+
+function resourceIndex(catalog:unknown){
+  const aliases=new Map<string,Set<string>>();
+  const availability=new Map<string,string>();
+  if(object(catalog))for(const category of ['skills','mcpTools','datasets','capabilities']){
+    const entries=catalog[category];
+    if(!Array.isArray(entries))continue;
+    for(const entry of entries){
+      if(!object(entry)||typeof entry.id!=='string')continue;
+      const id=entry.id,version=typeof entry.version==='string'?entry.version:undefined;
+      const short=version&&id.endsWith('@'+version)?id.slice(0,-version.length-1):id;
+      for(const alias of [id,short,entry.token,entry.resourceId,entry.label,entry.name,version&&short+'@'+version]){
+        if(typeof alias!=='string'||!alias)continue;
+        const matches=aliases.get(alias)??new Set<string>();
+        matches.add(id);aliases.set(alias,matches);
+      }
+      const env=entry.availability;
+      if(object(env)&&env.production===true&&env.test!==true)
+        availability.set(id,env.test===false?'正式可用，测试不可用':'正式可用，测试尚未核实');
+    }
+  }
+  return {aliases,availability};
+}
+
+export class ResourceBindingError extends RuntimeContractError {
+  constructor(detail:string,readonly question:string){super(detail);}
 }
 
 /** An author-side declaration, never a resource grant or a field in the sealed package. */
-export function checkAssemblyInputBindings(raw:unknown,scope:BindingScope,nativeAvailable?:boolean,candidate?:BindingScope) {
+export function checkAssemblyInputBindings(raw:unknown,scope:BindingScope,nativeAvailable?:boolean,candidate?:BindingScope,catalog?:unknown) {
   // New provider schemas require the array. Persisted earlier author responses have no declaration.
   if(raw===undefined)return;
   if(!Value.Check(AssemblyInputBindings,raw))
     throw new RuntimeContractError('必需输入来源无法与中台能力表匹配。请使用能力表中的来源和归属；未接入的能力请说明缺口。');
   const grants=selectedResources(scope);
-  for(const item of raw){
+  const {aliases,availability}=resourceIndex(catalog);
+  for(const [index,item] of raw.entries()){
     const source=sources[item.source];
     if(item.owner!==source.owner)
       throw new RuntimeContractError('必需输入的提供方与所选来源不符。'+source.description);
     if(item.source==='authorized_resource'){
-      if(!item.resource || !grants.has(item.resource))
-        throw new RuntimeContractError('需要的外部资源尚未绑定。请说明缺少哪项授权及其影响；工单答复不能授予资源。');
+      const ref=item.resource?.trim();
+      if(!ref||!grants.has(ref)){
+        const matches=ref?aliases.get(ref):undefined;
+        const [id]=matches??[];
+        if(!id||matches?.size!==1||!grants.has(id)){
+          const why=!ref?'没有填写资源标识':matches&&matches.size>1?'对应多个目录项':id?'对应的目录项未在本轮选择中':'无法对应到已公布的目录项';
+          const allowed=[...grants].map(key=>availability.has(key)?key+'（'+availability.get(key)+'）':key).join('、');
+          const field='inputBindings['+index+'].resource';
+          const question=id&&matches?.size===1?'“'+item.input+'”需要的资源 '+id+' 尚未选入草稿。要在资源中选择它，还是改用已选资料？':
+            (ref?'目录中对“'+ref+'”的引用'+(matches?.size?'有多个匹配项':'没有匹配项')+'。':'')+'“'+item.input+'”应该使用哪项资源？'+
+            (grants.size?'草稿目前已选择 '+[...grants].slice(0,5).join('、')+(grants.size>5?' 等':'')+'。':'可从资源目录选择它。');
+          throw new ResourceBindingError(field+'（'+item.input+'）的值 '+JSON.stringify(item.resource)+' '+why+'。本轮选择的准确 ID：'+(allowed||'无')+
+            '。按实际选择重新填写字段。正式端可用的已选引用可编写离线用例，测试端缺失仅影响真实试跑。',question);
+        }
+      }
     }else if(item.resource!==null){
       throw new RuntimeContractError('只有已授权的外部资源使用资源标识。中台内置来源由能力表确定。');
     }
@@ -52,14 +94,20 @@ export function checkAssemblyInputBindings(raw:unknown,scope:BindingScope,native
  * A model-written explanation is not evidence for extra prerequisites. */
 export class UnverifiedPlatformObjection extends RuntimeContractError {}
 
-export function unboundResource(quote:unknown,scope:BindingScope,bindings:unknown){
+export function unboundResource(quote:unknown,scope:BindingScope,bindings:unknown,catalog?:unknown){
   if(typeof quote!=='string'||!Value.Check(AssemblyInputBindings,bindings))return;
   const grants=selectedResources(scope);
-  return bindings.find(item=>item.source==='authorized_resource'&&item.owner==='platform'&&item.resource
-    &&quote.includes(item.resource)&&!grants.has(item.resource))?.resource??undefined;
+  const {aliases}=resourceIndex(catalog);
+  for(const item of bindings){
+    if(item.source!=='authorized_resource'||item.owner!=='platform'||!item.resource||!quote.includes(item.resource))continue;
+    const ref=item.resource.trim(),matches=aliases.get(ref);
+    if(grants.has(ref)||matches&&matches.size!==1)continue;
+    const [canonical]=matches??[ref];
+    if(!grants.has(canonical))return canonical;
+  }
 }
 
-export function checkedAssistantAnswer(reply:string,quote:unknown,request:string,scope:BindingScope,nativeAvailable?:boolean,bindings?:unknown) {
+export function checkedAssistantAnswer(reply:string,quote:unknown,request:string,scope:BindingScope,nativeAvailable?:boolean,bindings?:unknown,catalog?:unknown) {
   const platform=/中台|平台|接口|工具|资源目录|运行时|\b(?:platform|api|tool|runtime)\b/iu;
   const blocked=/(?:无法|不能|不可|未能|不支持|本轮未|暂未|尚未|因此未|无法继续).{0,14}(?:装配|组装|封装|封存|生成|创建|实现|执行|运行|完成)|(?:装配|生成|封装).{0,12}(?:受阻|被阻塞)|(?:必须新增|必须先提供|只能依赖).{0,25}(?:专用接口|专属接口)|\b(?:cannot|unable to) (?:assemble|build|generate|implement|run|execute)\b/iu;
   if(quote==null){
@@ -76,7 +124,7 @@ export function checkedAssistantAnswer(reply:string,quote:unknown,request:string
       throw new RuntimeContractError('引用的原句没有把该项列为当前必需条件。请按用户最新的要求整理。');
     if((scope.useRuntimeNative===false||nativeAvailable===false)&&/(?:使用|运行|启用|调用).{0,10}(?:原生会话|随包脚本)/u.test(quote))
       return '本单执行随包脚本需要已开启且可用的原生会话。'+(scope.useRuntimeNative===false?'本包当前关闭了原生会话。':'当前节点的原生运行时不可用。');
-    if(unboundResource(quote,scope,bindings))return '本包当前未绑定用户指定的外部资源。使用该资源前需要在装配时确认相应授权。';
+    if(unboundResource(quote,scope,bindings,catalog))return '本包当前未绑定用户指定的外部资源。使用该资源前需要在装配时确认相应授权。';
   }
   throw new UnverifiedPlatformObjection('装配助手尚未将所述阻塞对应到用户明确要求的接口和中台的实际限制。请按当前授权的文件、脚本和运行能力重新整理；确有业务前提时说明具体依据。');
 }

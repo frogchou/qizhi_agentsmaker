@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { CodexCliRunner, type CodexRunner } from '../../codex-runtime/src/index.js';
 import { nativeImageCapabilityDescription } from '../../codex-runtime/src/image-limits.js';
 import { checkMandatoryRuntimeRequest, checkRuntimeRequirements, runtimeInputQuestionIssue, RuntimeContractError } from './runtime-requirements.js';
-import { AssemblyInputBindings, checkAssemblyInputBindings, checkedAssistantAnswer, unboundResource, UnverifiedPlatformObjection } from './assembly-input-bindings.js';
+import { AssemblyInputBindings, checkAssemblyInputBindings, checkedAssistantAnswer, ResourceBindingError, unboundResource, UnverifiedPlatformObjection } from './assembly-input-bindings.js';
 import { addressesPending, asksOnly, assemblyEdit, confirmedBasics, obsoleteWorkFileBlocker, partialProposal, pendingFromReason, requestLimitation, type PartialProposal, type PendingRequirement } from './partial-proposal.js';
 import { workOrderContractForAssembly } from '../../agent-protocol/src/work-order-capabilities.js';
 import { EvidenceSchema } from '../../agent-protocol/src/schemas.js';
@@ -171,10 +171,11 @@ function legacyPendingResource(pending:PendingRequirement,messages:unknown,optio
   }
   if(named.size===1)return [...named][0];
 }
-export async function proposeConfig(input:{description:string;config?:unknown;messages?:unknown;pendingRequirement?:PendingRequirement;resourceOverrides?:Partial<Selection>;options?:unknown;workspacePath:string;workspace?:AssemblyWorkspaceContext;runner?:CodexRunner;signal?:AbortSignal;onProgress?:Progress}):
+export async function proposeConfig(input:{description:string;config?:unknown;messages?:unknown;pendingRequirement?:PendingRequirement;resourceOverrides?:Partial<Selection>;options?:unknown;bindingCatalog?:unknown;workspacePath:string;workspace?:AssemblyWorkspaceContext;runner?:CodexRunner;signal?:AbortSignal;onProgress?:Progress}):
   Promise<AssistantResponse> {
   const messages=Array.isArray(input.messages)?input.messages.filter(object).filter(m=>!m.sourceRunId).map(({role,content})=>({role,content})):input.messages;
   const current=object(input.config)?input.config:{};
+  const bindingCatalog=input.bindingCatalog??input.options;
   const mode=typeof current.useRuntimeNative==='boolean'?current.useRuntimeNative:undefined;
   const probe=object(input.options) && object(input.options.runtimeNative) ? input.options.runtimeNative.available : undefined;
   const existing=Array.isArray(current.criteria)?current.criteria.filter((v):v is string=>typeof v==='string'):[];
@@ -197,7 +198,7 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
     workOrderContractForAssembly(mode,typeof probe==='boolean'?probe:undefined),
     '用户通常用“事务记忆目录”表达跨工单保留和复用文件。除非明确坚持中台维护的物理归档目录，将文件读写安排到获授权的事务工作文件，保留原本用途和内容；说明实际位置由中台下发，不要求用户自行提供。不能声称脚本能直接写中台记忆归档。',
     ...(resumeWorkFiles?['先前草稿中“私钥和凭据文件不会同步”的阻塞已因工作文件能力更新而失效。继续整理原始需求并保留原有目标；用户要求继续时无需再次要求放弃或改写这一目标。']:[]),
-    'draft 和 clarification 中每个会阻止执行的必需输入填写一条 inputBindings。input 写业务输入名称；owner、source 选用内置来源及其归属。使用已授权外部资源时 resource 写其准确 token 或 id，其余情况为 null。answer 可填 []。',
+    'draft 和 clarification 中每个会阻止执行的必需输入填写一条 inputBindings。input 写业务输入名称。owner、source 选用内置来源及其归属。每条 authorized_resource 的 resource 只填一个本轮所选目录项的准确 id 或 token。多个资源分开填写。正式端可用且本包已选的资源可用于草稿和离线用例，即使测试端没有该资源。其他来源的 resource 为 null。answer 可填 []。',
     '只有用户明确指定的硬性前提与真实能力冲突时，才以中台能力为由停止装配。咨询用 answer；创建或修改请求用 partial 保留能够确定的名称和职责。二者均令 config、question 为 null。platformBlockerQuote 逐字引用本轮用户指定该前提的原文，reply 用用户能理解的语言指出哪项要求无法满足。若用户指定确切资源，在 inputBindings 中写其标识。其他情况 platformBlockerQuote=null。缺少业务专用接口本身不能证明业务做不到。遵守现有能力和授权边界。',
     'partialBasics 只用于 partial。editQuote、displayName、description 分别逐字摘取本轮明确要求装配或修改的短语、用户给定的名称和简短职责。没有明确内容的字段填 null。不可摘取示例、密码、敏感值、执行命令或推测内容。保留尚待处理的用户要求，等待用户决定；不要直接删除该要求、代选其他做法或生成缩减版配置。其余响应 partialBasics=null。',
     ...(pending?['pendingRequirement 是尚待用户决定的要求。只有本轮用户明确移除或替换它、或已可核实其先决条件得到满足，才可提交完整 draft，并在 pendingResolutionQuote 中逐字引用本轮对应的决定。继续、重试、改名和询问进展均不解除原要求。仍在编辑时用 partial 保留基础信息；纯咨询用 answer。']:[]),
@@ -241,7 +242,7 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
         const scope=response.kind==='draft'&&object(response.config)&&input.resourceOverrides?
           {...current,...catalogSelections(response.config,input.options),...input.resourceOverrides}:current;
         checkAssemblyInputBindings(response.inputBindings,scope,typeof probe==='boolean'?probe:undefined,
-          response.kind==='draft'&&object(response.config)?response.config:undefined);
+          response.kind==='draft'&&object(response.config)?response.config:undefined,bindingCatalog);
       }
       if (response.kind==='clarification' && typeof response.question==='string' && response.question.trim() && response.question.length<=4_000){
         const issue=runtimeInputQuestionIssue(response.question);
@@ -254,12 +255,12 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
         if(!reply && response.kind==='answer')throw new Error('装配助手未提供答复。');
         if(unresolved && editing && !response.platformBlockerQuote)
           return partialProposal(request,basics,unresolved);
-        const reason=checkedAssistantAnswer(reply,response.platformBlockerQuote,request,current,typeof probe==='boolean'?probe:undefined,response.inputBindings);
+        const reason=checkedAssistantAnswer(reply,response.platformBlockerQuote,request,current,typeof probe==='boolean'?probe:undefined,response.inputBindings,bindingCatalog);
         const limitation=response.platformBlockerQuote?reason:requestLimitation(request);
         if(editing && (limitation||unresolved)){
           const blocker=unresolved??pendingFromReason(limitation!);
           if(!unresolved&&blocker.requirement==='使用指定的外部资源'){
-            const missing=unboundResource(response.platformBlockerQuote,current,response.inputBindings);
+            const missing=unboundResource(response.platformBlockerQuote,current,response.inputBindings,bindingCatalog);
             if(missing)blocker.resource=missing;
           }
           return partialProposal(request,basics,blocker);
@@ -308,12 +309,13 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
           return {kind:'clarification',basics:confirmedBasics(resumedBrief??request,basics),
             question:'我还没从当前中台声明中核实这一步依赖哪项能力。你希望使用目录里的哪项资源，还是由智能体使用自身能力完成？'};
         }
+        if(error instanceof ResourceBindingError)return {kind:'clarification',question:error.question,basics:confirmedBasics(resumedBrief??request,basics)};
         if(error instanceof RuntimeContractError)return {kind:'answer',reply:'本轮未生成草稿。'+error.message};
         throw error;
       }
       const reason=error instanceof Error?error.message:'返回内容不是所需 JSON 对象。';
       await input.onProgress?.('正在按校验结果修正工作说明：'+reason.slice(0,300));
-      correction='\n\n请修正前次结构化交付中的字段并重新返回完整 JSON。具体原因：'+reason.slice(0,1000)+'\n原交付：'+body.slice(0,128_000);
+      correction='\n\n请修正前次结构化交付中的字段并重新返回完整 JSON。具体原因：'+(error instanceof ResourceBindingError?reason:reason.slice(0,1000))+'\n原交付：'+body.slice(0,128_000);
     }
   }
   throw new Error('装配助手未给出有效草稿。');
@@ -536,7 +538,7 @@ export async function generateCandidate(input:{config:AssemblyConfig;workspacePa
         if(audit.workspaceSource&&inheritedHandoff)audit.workspaceSource.nativeInstructionEditCount=nativeInstructionEdits?.length??0;
       }
       if(!Value.Check(proposal,draft))throw new Error('生成内容缺少所需字段或字段格式错误。请检查 '+(Value.Errors(proposal,draft).First()?.path||'/')+'。');
-      checkAssemblyInputBindings(draft.inputBindings,config,input.nativeAvailable,config);
+      checkAssemblyInputBindings(draft.inputBindings,config,input.nativeAvailable,config,input.resourceOptions);
       delete draft.inputBindings;
       draft.scripts??=input.previous?.scripts??[];
       if(!draft.scripts.length && requestsBundledScript(config.description,config.workflow,...config.criteria,change))

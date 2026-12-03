@@ -114,6 +114,47 @@ test('knowledge retrieval binds its public provider only when required and respe
   }
 });
 
+test('first draft resolves only unique selected catalog references and corrects an unclear binding in the same turn',async()=>{
+  const workspacePath=await mkdtemp(join(tmpdir(),'studio-editorial-first-turn-'));
+  const retrieve='knowledge.retrieve',skill='editorial@1.0.0',kb='kb-id';
+  const formal={available:true,availability:{test:false,production:true}};
+  const options={skills:[{id:skill,resourceId:'editorial',label:'编辑 Skill',version:'1.0.0',...formal}],
+    datasets:[{id:kb,label:'编辑资料库',...formal},{id:'unselected',label:'其他知识库',...formal}],
+    capabilities:[{id:retrieve,label:'知识检索',version:'1.1.0',...formal}]};
+  const selected={skills:[skill],datasetIds:[kb],mcpTools:[]};
+  const project={...config,...selected,capabilities:[]};
+  const brief='创建编辑资料检索助手。用已选的编辑 Skill 和知识库，通过 knowledge.retrieve 检索库内资料。固定用例模拟检索回执。';
+  const binding=(input,resource)=>({input,resource,source:'authorized_resource',owner:'platform'});
+  const propose=async(bindings,catalog=options)=>{
+    const prompts=[];
+    const result=await proposeConfig({description:brief,config:project,resourceOverrides:selected,options:catalog,workspacePath,
+      runner:{run:async({prompt})=>{
+        prompts.push(prompt);
+        return {lastMessage:JSON.stringify({kind:'draft',knowledgeUse:'retrieve',config:project,
+          inputBindings:bindings[Math.min(prompts.length-1,bindings.length-1)]})};
+      }}});
+    return {result,prompts};
+  };
+  try{
+    const aliases=[binding('编辑规范','editorial'),binding('业务资料','编辑资料库'),binding('检索证据','knowledge.retrieve@1.1.0')];
+    const first=await propose([aliases]);
+    assert.equal(first.result.kind,'draft');
+    assert.equal(first.prompts.length,1);
+    assert.deepEqual(first.result.config.capabilities,[retrieve]);
+    const correct=await propose([[binding('业务资料','无法识别')],aliases]);
+    assert.equal(correct.result.kind,'draft');
+    const repair=correct.prompts[1].split('具体原因：').at(-1).split('原交付：')[0];
+    for(const term of ['inputBindings[0].resource','无法识别',kb,skill,retrieve,'正式'])assert.ok(repair.includes(term),term);
+    const ambiguous={...options,datasets:[...options.datasets,{id:'other',label:'编辑资料库',...formal}]};
+    for(const [resource,catalog] of [['其他知识库',options],['editorial@9.0.0',options],['编辑资料库',ambiguous],[null,options]]){
+      const blocked=await propose([[binding('查证资料',resource)]],catalog);
+      assert.equal(blocked.result.kind,'clarification');
+      assert.match(blocked.result.question,/查证资料/);
+      assert.ok(!blocked.result.question.includes('请说明缺少哪项授权'));
+    }
+  }finally{await rm(workspacePath,{recursive:true,force:true});}
+});
+
 test('read-tool fixtures follow the catalog result envelope and exact decoded fields in real and simulated mode',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'studio-catalog-receipt-'));
   const before=process.env.MG_ASSEMBLY_IMAGE;

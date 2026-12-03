@@ -76,7 +76,7 @@ async function main(){
       version:project.version,displayName:project.displayName,description};
     const options={...dialogueCatalog(input.options,config,input.messages??[]),platformContract:input.platformRules};
     return proposeConfig({description,messages:input.messages,pendingRequirement:project.draft?.pendingRequirement??undefined,resourceOverrides:project.resourceOverrides,
-      config,options,workspacePath,workspace});
+      config,options,bindingCatalog:input.options,workspacePath,workspace});
   }
   if(input.action!=='generate') throw new Error('未知装配操作');
   let previous:PreviousCandidate|undefined;
