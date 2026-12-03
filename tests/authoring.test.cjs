@@ -46,7 +46,7 @@ test('the standalone compiler seals a candidate for the runtime installed on the
 });
 
 
-test('an unverified platform objection preserves the current brief for clarification',async()=>{
+test('an unverified platform objection preserves the brief without asking the user to select a tool',async()=>{
   const {proposeConfig}=require('../packages/assembled-agent/src/generator.ts');
   const workspacePath=await mkdtemp(join(tmpdir(),'studio-clarification-'));
   const request='创建一个智能体，名称叫月报助手。主要负责整理月报。';
@@ -59,19 +59,37 @@ test('an unverified platform objection preserves the current brief for clarifica
   try {
     const result=await proposeConfig({description:request,messages:[{role:'user',content:request}],workspacePath,runner});
     assert.equal(calls,2);
-    assert.equal(result.kind,'clarification');
+    assert.equal(result.kind,'draft_issue');
     assert.deepEqual(result.basics,{displayName:'月报助手',description:'整理月报'});
-    assert.ok(result.question);
+    assert.match(result.reply,/装配校验/);
+    assert.equal(result.question,undefined);
     assert.equal(result.blocker,undefined);
     const resumed=await proposeConfig({description:request,messages:[{role:'user',content:request},
       {role:'assistant',content:'本轮未生成草稿。'},{role:'user',content:'继续整理'}],workspacePath,runner});
-    assert.equal(resumed.kind,'clarification');
+    assert.equal(resumed.kind,'draft_issue');
     assert.deepEqual(resumed.basics,result.basics);
     const consultation=await proposeConfig({description:'请解释上次的结果。',workspacePath,runner});
     assert.equal(consultation.kind,'answer');
   } finally {
     await rm(workspacePath,{recursive:true,force:true});
   }
+});
+
+test('a tool question is repaired within the turn and a genuine business question is shown',async()=>{
+  const {proposeConfig}=require('../packages/assembled-agent/src/generator.ts');
+  const workspacePath=await mkdtemp(join(tmpdir(),'studio-business-question-'));
+  const config={agentId:'price-check',displayName:'报价核对',version:'1.0.0',capability:'quote.compare',
+    description:'比较报价',workflow:'按商品列出差额',criteria:[],skills:[],mcpTools:[],datasetIds:[],capabilities:[]};
+  const responses=[{kind:'clarification',questionTopic:'implementation',question:'采用 A 还是 B？'},
+    {kind:'draft',config,knowledgeUse:'none',inputBindings:[]},
+    {kind:'clarification',questionTopic:'delivery',question:'按含税价还是未税价比较？'}];
+  const runner={run:async()=>({lastMessage:JSON.stringify(responses.shift())})};
+  try{
+    const input={description:'创建一个比较报价的智能体。',workspacePath,runner};
+    assert.equal((await proposeConfig(input)).kind,'draft');
+    assert.equal((await proposeConfig(input)).question,'按含税价还是未税价比较？');
+    assert.equal(responses.length,0);
+  }finally{await rm(workspacePath,{recursive:true,force:true});}
 });
 
 test('resuming a legacy draft sends the same instructions as a draft with no obsolete blocker',async()=>{

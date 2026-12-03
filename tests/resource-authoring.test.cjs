@@ -102,10 +102,10 @@ test('knowledge retrieval binds its public provider only when required and respe
     assert.deepEqual(capabilityParameters(action,authorized),{query:'fixture',datasetIds:['kb']});
     assert.throws(()=>capabilityParameters(action,{...authorized,datasetIds:[]}),/超出工单/);
     const denied=await propose('retrieve',{capabilities:[]},[retrieve]);
-    assert.equal(denied.kind,'clarification');
-    assert.match(denied.question,/手动.*知识检索/);
+    assert.equal(denied.kind,'draft_issue');
+    assert.match(denied.reply,/手动.*知识检索/);
     assert.equal((await propose('retrieve',{datasetIds:[]})).kind,'clarification');
-    assert.match((await propose('retrieve',{},[],{...catalog,capabilities:[]})).question,/尚未公布.*知识检索/);
+    assert.match((await propose('retrieve',{},[],{...catalog,capabilities:[]})).reply,/尚未公布.*知识检索/);
     assert.deepEqual((await propose('catalog',{},[list,retrieve])).config.capabilities,[list]);
     assert.deepEqual((await propose('none')).config.capabilities,[]);
   }finally{
@@ -148,9 +148,9 @@ test('first draft resolves only unique selected catalog references and corrects 
     const ambiguous={...options,datasets:[...options.datasets,{id:'other',label:'编辑资料库',...formal}]};
     for(const [resource,catalog] of [['其他知识库',options],['editorial@9.0.0',options],['编辑资料库',ambiguous],[null,options]]){
       const blocked=await propose([[binding('查证资料',resource)]],catalog);
-      assert.equal(blocked.result.kind,'clarification');
-      assert.match(blocked.result.question,/查证资料/);
-      assert.ok(!blocked.result.question.includes('请说明缺少哪项授权'));
+      assert.equal(blocked.result.kind,'draft_issue');
+      assert.match(blocked.result.reply,/查证资料/);
+      assert.equal(blocked.result.question,undefined);
     }
   }finally{await rm(workspacePath,{recursive:true,force:true});}
 });

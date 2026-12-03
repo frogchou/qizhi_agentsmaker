@@ -66,6 +66,11 @@ def finish_turn(db, op, project, proposal, config=None):
         draft.update(state="clarification",question=text)
         if proposal.get("basics"):
             draft["config"] = {**(draft["config"] or project["config"]),**proposal["basics"]}
+    elif kind == "draft_issue":
+        text = proposal["reply"]
+        kind = "partial"
+        draft.update(state="partial", question=None)
+        draft["config"] = {**(draft["config"] or project["config"]), **proposal["basics"]}
     elif kind == "partial":
         blocker = proposal["blocker"]
         text = f"{blocker['requirement']}\n{blocker['reason']}\n{proposal['reply']}"

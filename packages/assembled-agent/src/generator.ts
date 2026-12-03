@@ -36,13 +36,15 @@ function imageToolContext() {
   return '可用工具目录：仅当本工单实际使用原生图片组件时，以下执行边界才适用。'+capability+
     '工具目录不会为智能体增加业务验收标准。仅当本草稿已要求 PNG 精确尺寸时，用 artifact 断言读取实际成品（path=/artifacts/0，valueJson 编码 format="png" 和指定的 width、height）。其他工单沿用各自的标准。';
 }
-export type AssistantResponse = PartialProposal | {kind:'clarification';question:string;basics?:PartialProposal['basics']} | {kind:'answer';reply:string} | {kind:'draft';config:AssemblyConfig;reply?:string};
+export type AssistantResponse = PartialProposal | {kind:'clarification';question:string;basics?:PartialProposal['basics']} | {kind:'draft_issue';reply:string;basics:PartialProposal['basics']} | {kind:'answer';reply:string} | {kind:'draft';config:AssemblyConfig;reply?:string};
 const criterionChanges=Type.Array(Type.Object({previous:Type.String(),requestQuote:Type.String(),replacement:Type.Union([Type.String(),Type.Null()])},
   {additionalProperties:false}),{maxItems:128});
 const quotedText=Type.Union([Type.String({minLength:1,maxLength:4_000}),Type.Null()]);
 const partialBasics=Type.Object({editQuote:quotedText,displayName:quotedText,description:quotedText},{additionalProperties:false});
 const draftResponse=(mode?:boolean,editingCriteria=false,pending=false)=>Type.Object({kind:Type.Union([Type.Literal('clarification'),Type.Literal('answer'),Type.Literal('partial'),Type.Literal('draft')]),
   reply:Type.Union([Type.String(),Type.Null()]),question:Type.Union([Type.String(),Type.Null()]),
+  questionTopic:Type.Optional(Type.Union([Type.Literal('goal'),Type.Literal('materials'),Type.Literal('delivery'),Type.Literal('implementation'),Type.Null()],
+    {description:'澄清的主题依次对应目标、业务资料、交付、技术实现。其余响应填 null。'})),
   inputBindings:Type.Optional(AssemblyInputBindings),
   knowledgeUse:Type.Union([Type.Literal('retrieve'),Type.Literal('catalog'),Type.Literal('none')]),
   platformBlockerQuote:Type.Optional(quotedText),
@@ -148,11 +150,13 @@ function knowledgeSelection(use:unknown,proposed:Record<string,unknown>,current:
   }
   if(use!=='retrieve'&&!choices.capabilities.includes(retrieve))return;
   if(overrides?.capabilities && !overrides.capabilities.includes(retrieve))
-    return '当前手动选择的业务能力没有包含知识检索。要读取库内资料，请在业务能力中勾选知识检索（knowledge.retrieve），或告诉我改用哪种资料来源。';
+    throw new ResourceBindingError('按用户固定的资源范围整理草稿。','当前手动固定的资源范围没有包含知识检索，草稿中的库内检索步骤缺少授权。');
   if(!catalogSelections({capabilities:[retrieve]},options).capabilities.length)
-    return '当前可读取的中台合同尚未公布可用的知识检索能力（knowledge.retrieve）。要保留检索要求等待能力可用，还是改用你提供的资料？';
-  if(!(overrides?.datasetIds??choices.datasetIds).length)
-    return '读取库内资料需要至少一个可用的知识库。请在资源中选择允许检索的知识库，或指出可使用的其他资料来源。';
+    throw new ResourceBindingError('按实际目录核对库内检索步骤。','当前中台尚未公布可用的知识检索能力，草稿中的库内检索步骤暂时无法核实。');
+  if(!(overrides?.datasetIds??choices.datasetIds).length){
+    if(overrides?.datasetIds)return '当前资料范围没有包含知识库。这份交付可以依据哪些业务资料？';
+    return '这份交付需要依据哪份业务资料？可以给出资料名称或说明来源。';
+  }
   proposed.capabilities=[...new Set([...(overrides?.capabilities??choices.capabilities),retrieve])];
   proposed.datasetIds=overrides?.datasetIds??choices.datasetIds;
 }
@@ -197,20 +201,20 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
   const prompt=['你是栖知装配平台的智能体装配助手。根据用户的委托写清智能体的职责、可用资源和要交付的结果。保留用户指定的做法，其余实现步骤留给智能体。启用 Codex 原生会话时，由 Codex 根据工单和节点实际提供的工具自主完成任务。中台公布的命名、存储和交付约定应与用户的业务要求分开说明。',
     workOrderContractForAssembly(mode,typeof probe==='boolean'?probe:undefined),
     '用户通常用“事务记忆目录”表达跨工单保留和复用文件。除非明确坚持中台维护的物理归档目录，将文件读写安排到获授权的事务工作文件，保留原本用途和内容；说明实际位置由中台下发，不要求用户自行提供。不能声称脚本能直接写中台记忆归档。',
-    'draft 和 clarification 中每个会阻止执行的必需输入填写一条 inputBindings。input 写业务输入名称。owner、source 选用内置来源及其归属。每条 authorized_resource 的 resource 只填一个本轮所选目录项的准确 id 或 token。多个资源分开填写。正式端可用且本包已选的资源可用于草稿和离线用例，即使测试端没有该资源。其他来源的 resource 为 null。answer 可填 []。',
+    'inputBindings 记录已明确的必要业务输入及实际来源。运行时才决定的工具和中间步骤不构成必需输入。没有此类输入时填 []。owner、source 按内置来源及其归属填写。每个 authorized_resource 填一个本轮已选目录项的准确 id 或 token。可引用已选的仅正式端可用资源并注明测试条件。其他来源的 resource 为 null。',
     '只有用户明确指定的硬性前提与真实能力冲突时，才以中台能力为由停止装配。咨询用 answer；创建或修改请求用 partial 保留能够确定的名称和职责。二者均令 config、question 为 null。platformBlockerQuote 逐字引用本轮用户指定该前提的原文，reply 用用户能理解的语言指出哪项要求无法满足。若用户指定确切资源，在 inputBindings 中写其标识。其他情况 platformBlockerQuote=null。缺少业务专用接口本身不能证明业务做不到。遵守现有能力和授权边界。',
     'partialBasics 只用于 partial。editQuote、displayName、description 分别逐字摘取本轮明确要求装配或修改的短语、用户给定的名称和简短职责。没有明确内容的字段填 null。不可摘取示例、密码、敏感值、执行命令或推测内容。保留尚待处理的用户要求，等待用户决定；不要直接删除该要求、代选其他做法或生成缩减版配置。其余响应 partialBasics=null。',
     ...(pending?['pendingRequirement 是尚待用户决定的要求。只有本轮用户明确移除或替换它、或已可核实其先决条件得到满足，才可提交完整 draft，并在 pendingResolutionQuote 中逐字引用本轮对应的决定。继续、重试、改名和询问进展均不解除原要求。仍在编辑时用 partial 保留基础信息；纯咨询用 answer。']:[]),
     '依据内置输入来源和本次已选资源区分用户业务输入、中台下发的资料和运行时自行取得的结果。中台掌管的归属、路由、路径及接口由中台说明。无法用已声明能力实现的依赖在装配时向用户说明，不得推迟到试跑索取。首次生成和修改既有版本都要核对这项约束。保留真实的授权和核验要求，不能虚构证据，也不要将助手猜测的额外条件列为用户必填。',
     '中台目前已接入的模型运行时是 Codex。若用户明确要求其他尚未接入的模型运行时，请说明所需适配器并询问是否接受现有运行时，保留用户的选择。',
     '阅读原始需求、当前配置和历次对话，优先处理最后一条用户消息。用户询问当前配置、能力或操作且未请求修改时，kind=answer，在 reply 中简短答复，question 与 config 设为 null。',
-    '若仍有会改变业务结果且无法合理推断的歧义，kind=clarification，question 填一个具体问题，reply 和 config 为 null。已有答案时不要重复询问。',
+    '仅在目标、资料范围或交付要求有会改变业务结果且无法推断的歧义时使用 clarification。问一个业务问题。工具、库、步骤和算法由助手或工单运行时从实际可用项中选择。资料来源不明确时问业务资料名称，不要求用户选择工具或解释技术依赖。',
     '创建或调整请求在条件具备时，结合当前配置给出完整新稿，同时在 reply 中面向用户具体说明本轮确定或改变的内容。需要资源时可指出建议及原因。程序生成、测试和发布状态由中台报告。',
     'criteria 用几句简短的话概括用户明确希望这个包做到什么。只保留当前委托承诺的结果；用途已说明期望时也可以填空数组。不引入额外行业规则、评分表、测试阶段或证明材料，不替运行时设计自检。',
     '信息足够时 kind=draft，question=null，config 填完整。displayName 是中文显示名。capability 是规划器使用的英文小写点分机器标识，如报价核对用 enterprise.quote.reconcile、库存比对用 enterprise.inventory.compare。该字段不得使用中文、空格或自然语言。每段以英文小写字母开头，可含数字或下划线，至少两段，不能以 platform. 开头。根据本次实际工作取名。',
     'agentId 用英文小写字母开头，以小写字母、数字和单个连字符组成，如 inventory-check。不要使用平台保留的 mg- 前缀。version 为不带前导零的三段数字，如 1.0.0。capabilities 是可选子能力，不得包含自身 capability。',
-    '根据目录公布的用途、参数和执行环境，主动为需要的步骤选择匹配的 Skill、MCP 和知识库，填入 config 对应数组。用目录的精确 id（版本化资源 id@version）。resourceOverrides 中的类别是用户固定的选择，包括空数组；其他类别的建议由用户确认草稿后授权。availability 说明两端的实际可用性，只在正式端可用的资源可用于设计，说明测试端仍缺少它。工单中通过目标中台解析引用。工作流程应说明需要的输入、步骤和交付。',
-    'knowledgeUse 描述本轮草稿的完整流程。工单需要从中台知识库检索正文、证据或根据检索结果回答时填 retrieve；只列出库名、描述或保留引用时填 catalog；其他情况及纯咨询填 none。检索需要同时绑定所用的 datasetIds 和目录公布的业务能力 knowledge.retrieve。列目录本身不需要检索正文。业务能力的 inputSchema 和 resultSchema 是目标中台公布的工单契约，实际授权还按每份工单收窄。手动选择缺少所需权限时用日常语言向用户说明需要勾选哪项。',
+    'workflow 写明业务输入、交付和用户明确指定的做法。其余实现步骤由运行时根据实际工单选择。需要企业资源时根据目录用途、参数和环境自行匹配，将精确 id 填入 config（版本化资源为 id@version）。resourceOverrides 是用户固定的范围，包括空数组。其他类别由助手提出并随草稿确认。availability 代表两端实际可用性，仅正式端可用的资源可以设计并注明测试端缺项。工单由目标中台解析引用。',
+    'knowledgeUse 描述本轮草稿的资料用途。检索库内正文或证据填 retrieve，只列目录填 catalog，其他情况填 none。检索时根据资料范围绑定 datasetIds 和目录中的 knowledge.retrieve。inputSchema 和 resultSchema 是目标中台公布的契约。用户已固定资源范围时尊重其选择，具体说明受影响的业务步骤。',
     '用户明确要求在智能体包中内置脚本时，将每个要求的实际文件列入 config.bundledScriptPaths，放在 scripts/ 下。尊重指定的文件名；未命名时按用途命名。仅在工单中临时写代码的能力不要求随包交付脚本。',
     '需要在工单工作步骤中运行的随包脚本也列入 workOrderScriptPaths。仅随包交付文件时此数组为空。用户明确要求运行而当前工作模式或指定格式不支持时，请在答复中说明缺少的条件。',
     '保持用户原定的职责分工。用户只提供内容、由智能体据此分析或创作时，分析所得的题材、意境、结构及其他中间产物属于智能体的工作。不要把这些内容或可选偏好写成用户的必填输入。对没有指定的可选项采用原定默认值。',
@@ -238,12 +242,14 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
         if(question)return {kind:'clarification',question,basics:confirmedBasics(resumedBrief??request,basics)};
       }
       if(response.kind==='draft'||response.kind==='clarification'){
-        const scope=response.kind==='draft'&&object(response.config)&&input.resourceOverrides?
+        const scope=response.kind==='draft'&&object(response.config)?
           {...current,...catalogSelections(response.config,input.options),...input.resourceOverrides}:current;
         checkAssemblyInputBindings(response.inputBindings,scope,typeof probe==='boolean'?probe:undefined,
           response.kind==='draft'&&object(response.config)?response.config:undefined,bindingCatalog);
       }
       if (response.kind==='clarification' && typeof response.question==='string' && response.question.trim() && response.question.length<=4_000){
+        if(response.questionTopic==='implementation'||/(?:哪(?:个|项|种|些|一种|一个)|哪个目录里的)\s*(?:企业|技术|目录里的|目录中的|中台的)?\s*(?:工具|MCP|Skill|技术方案|实现方式)|目录里的哪项资源|(?:which|what)\s+(?:tool|mcp|skill)\b/iu.test(response.question))
+          throw new ResourceBindingError('工具选择属于实现决定，请按实际目录自行整理草稿。','助手未能为本轮草稿确定可核验的实现方式。');
         const issue=runtimeInputQuestionIssue(response.question);
         if(issue)throw new RuntimeContractError(issue);
         return {kind:'clarification',question:response.question.trim()};
@@ -304,11 +310,9 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
         if(editing&&pending)return partialProposal(request,basics,pending);
         const limitation=editing?requestLimitation(request):undefined;
         if(limitation)return partialProposal(request,basics,pending??pendingFromReason(limitation));
-        if(editing && error instanceof UnverifiedPlatformObjection) {
-          return {kind:'clarification',basics:confirmedBasics(resumedBrief??request,basics),
-            question:'我还没从当前中台声明中核实这一步依赖哪项能力。你希望使用目录里的哪项资源，还是由智能体使用自身能力完成？'};
-        }
-        if(error instanceof ResourceBindingError)return {kind:'clarification',question:error.question,basics:confirmedBasics(resumedBrief??request,basics)};
+        if(editing && error instanceof UnverifiedPlatformObjection)
+          return {kind:'draft_issue',basics:confirmedBasics(resumedBrief??request,basics),reply:'已保留本轮需求。助手未能给出草稿所依赖的具体平台限制，修正后仍未通过装配校验。'};
+        if(error instanceof ResourceBindingError)return {kind:'draft_issue',reply:error.summary,basics:confirmedBasics(resumedBrief??request,basics)};
         if(error instanceof RuntimeContractError)return {kind:'answer',reply:'本轮未生成草稿。'+error.message};
         throw error;
       }

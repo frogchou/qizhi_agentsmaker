@@ -31,6 +31,8 @@
 
 ### 多轮对话和确认生成
 
+装配助手自行匹配目录中的企业工具。草稿的 `clarification` 用于需要用户决定的目标、资料范围或交付要求。未能校正的工具引用或未经证实的能力异议以 `partial` 保存已明确的职责，`question` 为空，保留具体校验原因。只有 `ready` 的草稿可确认生成。
+
 1. 创建或打开一个项目。把第一条消息发送到 `POST /agents/{id}/messages`，例如 `{"message":"我想做一个按月汇总报价的助手","requestId":"chat-1","revision":1}`。平台保存用户原文，按当前版本的已讨论配置、待确认要求、候选源码和已导入工作资料调用本机 Codex。发送消息无需 Docker。
 2. 轮询 `GET /operations/{operationId}`。转为 `completed` 后重新读取项目。每条消息含 `role`、`content`、`operationId`、`version` 和 UTC `createdAt`。助手结果 `outcome` 可以是 `answer`（咨询）、`clarification`（澄清）、`partial`（已保存部分草稿与阻碍）或 `draft`（可核对的完整草稿）。回答助手的问题时，通过同一消息接口另发一轮。
 3. `draft` 返回 `state`、`config`、`question`、`pendingRequirement`、`basePackageDigest` 和 `canGenerate`。状态包含 `empty`、`clarification`、`partial`、`ready`、`stale`。待处理要求给出 `{requirement,reason}`，已核实的特定资源要求也携带 `resource`。草稿就绪后可核对职责、流程、验收条件和选用的资源。用户提交 `{"revision":当前修订号,"requestId":"generate-1"}` 后，平台重新核对目录，使用草稿和所选基线生成候选并运行固定用例。

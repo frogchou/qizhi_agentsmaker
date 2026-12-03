@@ -42,7 +42,7 @@ function resourceIndex(catalog:unknown){
 }
 
 export class ResourceBindingError extends RuntimeContractError {
-  constructor(detail:string,readonly question:string){super(detail);}
+  constructor(detail:string,readonly summary:string){super(detail);}
 }
 
 /** An author-side declaration, never a resource grant or a field in the sealed package. */
@@ -66,11 +66,9 @@ export function checkAssemblyInputBindings(raw:unknown,scope:BindingScope,native
           const why=!ref?'没有填写资源标识':matches&&matches.size>1?'对应多个目录项':id?'对应的目录项未在本轮选择中':'无法对应到已公布的目录项';
           const allowed=[...grants].map(key=>availability.has(key)?key+'（'+availability.get(key)+'）':key).join('、');
           const field='inputBindings['+index+'].resource';
-          const question=id&&matches?.size===1?'“'+item.input+'”需要的资源 '+id+' 尚未选入草稿。要在资源中选择它，还是改用已选资料？':
-            (ref?'目录中对“'+ref+'”的引用'+(matches?.size?'有多个匹配项':'没有匹配项')+'。':'')+'“'+item.input+'”应该使用哪项资源？'+
-            (grants.size?'草稿目前已选择 '+[...grants].slice(0,5).join('、')+(grants.size>5?' 等':'')+'。':'可从资源目录选择它。');
+          const summary='草稿中“'+item.input+'”的资源引用'+why+'。本轮未形成可确认的草稿。';
           throw new ResourceBindingError(field+'（'+item.input+'）的值 '+JSON.stringify(item.resource)+' '+why+'。本轮选择的准确 ID：'+(allowed||'无')+
-            '。按实际选择重新填写字段。正式端可用的已选引用可编写离线用例，测试端缺失仅影响真实试跑。',question);
+            '。按实际选择重新填写字段。正式端可用的已选引用可编写离线用例，测试端缺失仅影响真实试跑。',summary);
         }
       }
     }else if(item.resource!==null){

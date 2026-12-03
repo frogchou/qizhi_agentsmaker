@@ -91,7 +91,7 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(data["action"],"propose")
         text=data["messages"][-1]["content"]
         if text=="clarify":return {"kind":"clarification","question":"报告给谁？"}
-        if text=="review scope":return {"kind":"clarification","basics":{"displayName":"月报助手","description":"整理月报"},"question":"要使用哪项资源？"}
+        if text=="review scope":return {"kind":"draft_issue","basics":{"displayName":"月报助手","description":"整理月报"},"reply":"草稿的资料引用未通过校验。"}
         if text=="block":return {"kind":"partial","basics":{"description":"制作报告"},"blocker":{"requirement":"指定输入","reason":"需要确认渠道"},"reply":"请选择。"}
         if text=="ask":return {"kind":"answer","reply":"这是当前设计。"}
         if text=="fail":raise RuntimeError("模型暂不可用")
@@ -257,7 +257,8 @@ class ConversationTests(unittest.TestCase):
         self.message("review scope","scope")
         self.studio.jobs.run()
         draft=Store(self.root).get("reporter")["draft"]
-        self.assertEqual(draft["state"],"clarification")
+        self.assertEqual(draft["state"],"partial")
+        self.assertIsNone(draft["question"])
         self.assertEqual(draft["config"]["displayName"],"月报助手")
         self.assertEqual(draft["config"]["description"],"整理月报")
         self.assertIsNone(draft["pendingRequirement"])
