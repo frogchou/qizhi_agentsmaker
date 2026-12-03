@@ -11,7 +11,7 @@ from pathlib import Path
 
 from client import Middle
 import conversation
-from resource_catalog import FORMAT, apply_selection, fixture_options, merge_catalog, preserve_unknown_selections, read_catalog, resource_references
+from resource_catalog import FORMAT, apply_selection, capability_contracts, fixture_options, merge_catalog, preserve_unknown_selections, read_catalog, resource_references
 from store import ApiError, DIGEST, SELECTIONS, Store, string
 from unpack import unpack_bytes
 
@@ -200,6 +200,7 @@ class Studio:
                         config.pop("nativeSkills",None)
                         config=apply_selection(config,project["resourceOverrides"],contract["options"])
                         proposal["resourceReferences"]=resource_references(config,contract["options"])
+                        proposal["capabilityContracts"]=capability_contracts(config,contract["options"])
                     if mode=="message":
                         with self.store.connection(True) as db:
                             conversation.finish_turn(db,op,project,proposal,config)
@@ -216,6 +217,8 @@ class Studio:
                 lock=resource_references(config,contract["options"])
                 if mode=="confirm" and (reviewed:=project["draft"].get("resourceReferences")) is not None and reviewed!=lock:
                     raise ApiError(409,"已核对草稿的资源摘要已改变，请重新核对草稿后再生成")
+                if mode=="confirm" and (reviewed_caps:=project["draft"].get("capabilityContracts")) is not None and reviewed_caps!=capability_contracts(config,contract["options"]):
+                    raise ApiError(409,"已核对草稿的能力契约已改变，请重新核对草稿后再生成")
                 fixed_options=fixture_options(lock,contract["options"])
                 sealed=engine({"action":"generate","config":config,"build":build,"resources":lock,"work":tmp,"path":str(candidate),
                                "instruction":project["instruction"],"options":contract["options"],**context})

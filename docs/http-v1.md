@@ -50,6 +50,10 @@
 
 装配服务分别从测试和正式中台读取 `GET /v1/assembly-platform/resources/skills`、`mcp-tools` 和 `knowledge-bases`。桌面从统一合同的 `options.skills`、`options.mcpTools`、`options.datasets` 读取完整目录。Skill 和 MCP 的 `id` 是带版本的 token，知识库使用自身标识。每项有公开名称、说明和 `availability:{test,production,conflict?}`。两端可用性均可为 true、false 或 null，分别表示可用、已核实不可用和未知。同一版本在两端摘要不同时，目录优先展示正式端，标记 conflict 并将 test 设为 false。仅正式可用的资源可以生成候选，测试运行仍须测试中台拥有同一资源。
 
+`options.capabilities` 合并两端装配合同公布的业务能力，使用相同的 `availability`。每项保留能力标识、提供者 `agentId`、版本、调用效果、`inputSchema` 和 `resultSchema`（如果中台提供）。同一标识的提供者、版本、效果或输入输出契约有差异时展示正式合同并标记冲突。就绪草稿会保存本次选择的能力契约。在确认前契约发生变化时，需重新核对草稿。
+
+需要从知识库检索正文的草稿同时列出 `config.datasetIds` 和 `config.capabilities` 中的 `knowledge.retrieve`。只查看目录、保留引用或使用其他资料的工作不会因此获得检索建议。手动选择排除检索能力时，助手询问是否调整授权。即使候选已经声明两项，运行时也只能检索工单、版本及目标中台共同授权的知识库。仅正式可用的知识库或检索能力需要测试端具备对应项，才可在那里执行真实检索。
+
 `options.resourceCatalogStatus` 分别给出两端目录状态及 `unavailableCategories`。未配置正式中台时使用测试端目录。旧中台只有合同目录时可读取已有名称和说明，版本化资源需要可核实的摘要才能用于新封包。401、503 或知识库连接失败会显示未知。此前的选择保存在项目和草稿中。显式设置的离线装配读取同一对连接的缓存快照。
 
 助手根据实时说明建议已公布资源，项目详情 `draft.config` 展示本轮实际选择，`resourceOverrides` 仅列人工固定的类别。用户确认前，`draft.resourceReferences` 保存本次核对的 Skill/MCP 标识、版本和摘要。确认时摘要变化需要重新核对草稿。人工决定属于各自的项目，升级时以选定候选或本版本已讨论草稿为基础。历史已生成项目会保留已有非空资源选择；早期完整配置中的空数组缺少来源记录，升级后按可推荐处理。

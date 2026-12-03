@@ -12,13 +12,15 @@ function dialogueCatalog(options:Record<string,any>,config:Record<string,any>,me
   for(const [category,field] of [['skills','skills'],['mcpTools','mcpTools'],['datasets','datasetIds'],['capabilities','capabilities']]){
     const selected=new Set(config[field]??[]);
     result[category]=(options[category]??[]).map((item:Record<string,any>)=>{
-      const {id,label,name,version,description,effect,available,availability,toolId,inputSchema,outputSchema,resultContract}=item;
+      const {id,label,name,version,description,effect,available,availability,toolId,inputSchema,outputSchema,resultContract,agentId,resultSchema}=item;
       const request=messages.at(-1)?.content??'';
       const named=request.includes(id)||Boolean((label||name)&&request.includes(label||name));
       const text=typeof description==='string'&&!selected.has(id)&&!named&&description.length>320?description.slice(0,320)+'…':description;
+      const relevant=selected.has(id)||named||category==='capabilities'&&id==='knowledge.retrieve'&&config.datasetIds?.length>0;
       const row={id,label:label??name,version,description:text,effect,available,availability,
-        ...(category==='mcpTools'&&(selected.has(id)||named)&&{toolId,inputSchema,outputSchema,resultContract})};
-      if(selected.has(id)||named)important.add(row);
+        ...(category==='mcpTools'&&relevant&&{toolId,inputSchema,outputSchema,resultContract}),
+        ...(category==='capabilities'&&relevant&&{agentId,inputSchema,resultSchema})};
+      if(relevant)important.add(row);
       return row;
     });
   }
@@ -35,8 +37,8 @@ function dialogueCatalog(options:Record<string,any>,config:Record<string,any>,me
     for(const {key,row} of rows){
       let compact=important.has(row)?row:{...row,description:typeof row.description==='string'?row.description.slice(0,80):undefined};
       if(important.has(row)&&bytes(compact)+1>remaining){
-        const {inputSchema,outputSchema,resultContract,...summary}=row;
-        compact={...summary,schemasOmitted:Boolean(inputSchema||outputSchema||resultContract)};
+        const {inputSchema,outputSchema,resultContract,resultSchema,...summary}=row;
+        compact={...summary,schemasOmitted:Boolean(inputSchema||outputSchema||resultContract||resultSchema)};
       }
       const cost=bytes(compact)+1;
       if(cost<=remaining){result[key].push(compact);remaining-=cost;}

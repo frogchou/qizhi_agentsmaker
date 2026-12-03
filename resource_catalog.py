@@ -5,6 +5,8 @@ from store import ApiError, DIGEST, SELECTIONS
 
 
 ROUTES = {"skills":"skills", "mcpTools":"mcp-tools", "datasets":"knowledge-bases"}
+CATEGORIES = (*ROUTES,"capabilities")
+CAPABILITY_CONTRACT = ("agentId","version","effect","inputSchema","resultSchema")
 PUBLIC_FIELDS = ("id","resourceId","token","kind","name","label","description","version","digest","effect","state","available")
 FORMAT = "platform-resource-refs/v1"
 
@@ -36,15 +38,20 @@ def read_catalog(middle,contract):
                 return field,entries,False
             return field,None,False
     with ThreadPoolExecutor(max_workers=len(ROUTES)) as pool:
-        return {key:(items,complete) for key,items,complete in pool.map(read,ROUTES.items())}
+        catalog={key:(items,complete) for key,items,complete in pool.map(read,ROUTES.items())}
+    rows=contract.get("options",{}).get("capabilities")
+    valid=isinstance(rows,list) and all(isinstance(row,dict) and isinstance(row.get("id"),str) for row in rows)
+    catalog["capabilities"]=({row["id"]:{**{key:row[key] for key in ("id","label","description",*CAPABILITY_CONTRACT) if key in row},
+                                        "available":True} for row in rows} if valid else None,valid)
+    return catalog
 
 
 def summarize(catalog,configured=True):
-    missing = [field for field in ROUTES if not catalog.get(field,(None,False))[1]]
+    missing = [field for field in CATEGORIES if not catalog.get(field,(None,False))[1]]
     state = "available"
     if not configured:
         state = "unconfigured"
-    elif all(catalog.get(k,(None,False))[0] is None for k in ROUTES):
+    elif all(catalog.get(k,(None,False))[0] is None for k in CATEGORIES):
         state = "unavailable"
     elif missing:
         state = "partial"
@@ -54,7 +61,7 @@ def summarize(catalog,configured=True):
 def merge_catalog(options,test,production,configured):
     merged = dict(options)
     merged["resourceCatalogStatus"] = {"test":summarize(test),"production":summarize(production,configured)}
-    for field in ROUTES:
+    for field in CATEGORIES:
         test_rows,test_complete = test.get(field,(None,False))
         prod_rows,prod_complete = production.get(field,(None,False))
         test_ids,prod_ids = test_rows or {},prod_rows or {}
@@ -64,7 +71,8 @@ def merge_catalog(options,test,production,configured):
             can_test = True if trial and trial.get("available") is True else False if test_complete else None
             can_prod = True if formal and formal.get("available") is True else False if prod_complete else None
             primary = formal if can_prod else trial if can_test else formal or trial
-            conflict = bool(can_test and can_prod and field!="datasets" and trial.get("digest")!=formal.get("digest"))
+            compare=CAPABILITY_CONTRACT if field=="capabilities" else () if field=="datasets" else ("digest",)
+            conflict = bool(can_test and can_prod and any(trial.get(key)!=formal.get(key) for key in compare))
             availability = {"test":False if conflict else can_test,"production":can_prod}
             if conflict:
                 availability["conflict"] = True
@@ -109,6 +117,12 @@ def resource_references(config,options):
     return refs
 
 
+def capability_contracts(config,options):
+    selected=set(config.get("capabilities",[]))
+    return {row["id"]:{key:row[key] for key in CAPABILITY_CONTRACT if key in row}
+            for row in options.get("capabilities",[]) if row["id"] in selected}
+
+
 def fixture_options(refs,options):
     result={}
     for category in ("skills","mcpTools"):
@@ -132,7 +146,7 @@ def preserve_unknown_selections(project,options):
     """A failed directory read does not revoke the operator's last reviewed references."""
     statuses=options["resourceCatalogStatus"]
     previous=project["draft"].get("config") or project["config"]
-    for field in ("skills","mcpTools","datasetIds"):
+    for field in SELECTIONS:
         category="datasets" if field=="datasetIds" else field
         unknown=any(status["state"]!="unconfigured" and category in status["unavailableCategories"] for status in statuses.values())
         if unknown:

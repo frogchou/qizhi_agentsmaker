@@ -6,6 +6,7 @@ const {join}=require('node:path');
 const {checkedResources,compile,executableSnapshot,readSnapshot,seal}=require('../packages/assembled-agent/src/package.ts');
 const {proposeConfig}=require('../packages/assembled-agent/src/generator.ts');
 const {runAssertions}=require('../packages/assembled-agent/src/examples.ts');
+const {publicCapabilityCatalog,capabilityParameters}=require('../packages/assembled-agent/src/capability-contracts.ts');
 const {skillBundleDigest}=require('../packages/codex-runtime/src/assembly-resources-skill.ts');
 
 const pin={id:'guide',version:'1.0.0',digest:'a'.repeat(64)};
@@ -68,6 +69,49 @@ test('a recommended public resource can be bound in the reviewed draft and relea
     assert.equal(withdrawn.kind,'partial');
     assert.equal(withdrawn.blocker.resource,'lookup@1.0.0');
   }finally{await rm(workspacePath,{recursive:true,force:true});}
+});
+
+test('knowledge retrieval binds its public provider only when required and respects manual grants',async()=>{
+  const workspacePath=await mkdtemp(join(tmpdir(),'studio-knowledge-proposal-'));
+  const before=process.env.MG_ASSEMBLY_IMAGE;
+  process.env.MG_ASSEMBLY_IMAGE='sha256:'+'a'.repeat(64);
+  const retrieve='knowledge.retrieve',list='knowledge.datasets.list';
+  const inputSchema={type:'object',properties:{query:{type:'string'},datasetIds:{type:'array',items:{type:'string'}}},required:['query','datasetIds']};
+  const resultSchema={type:'object',properties:{evidence:{type:'array',items:{type:'string'}}},required:['evidence']};
+  const catalog={datasets:[{id:'kb',available:true}],capabilities:[retrieve,list].map(id=>({id,available:true,availability:{test:false,production:true},
+    ...(id===retrieve&&{effect:'read',inputSchema,resultSchema})}))};
+  const candidate={...config,skills:[],mcpTools:[],datasetIds:['kb'],capabilities:[]};
+  const propose=async(use,overrides={},suggested=[],options=catalog)=>{
+    const body={kind:'draft',config:{...candidate,capabilities:suggested},knowledgeUse:use,inputBindings:[],reply:'请核对'};
+    return proposeConfig({description:'创建一个资料助手',config:candidate,workspacePath,resourceOverrides:overrides,options,
+      runner:{run:async()=>({lastMessage:JSON.stringify(body)})}});
+  };
+  try{
+    const draft=(await propose('retrieve')).config;
+    assert.deepEqual(draft.capabilities,[retrieve]);
+    const selected=publicCapabilityCatalog(catalog.capabilities,draft.capabilities);
+    const pkg=join(workspacePath,'candidate');
+    const source='export function run(){return {kind:"finish",output:{answer:"done"}}}';
+    const generated={source,inputFields:[],resultFields:[{name:'answer',type:'string',description:'结果'}],cases:[]};
+    const {packageDigest}=await seal(pkg,draft,{format:refs.format,skills:[],mcpTools:[]},generated,compile(source),undefined,selected);
+    const snapshot=await executableSnapshot(pkg,packageDigest);
+    assert.deepEqual(snapshot.config.datasetIds,['kb']);
+    assert.deepEqual(snapshot.capabilityCatalog,[{capability:retrieve,effect:'read',inputSchema,resultSchema}]);
+    const action={kind:'capability',capability:retrieve,input:{query:'fixture'}};
+    const authorized={capabilities:[retrieve],catalog:snapshot.capabilityCatalog,datasetIds:['kb']};
+    assert.deepEqual(capabilityParameters(action,authorized),{query:'fixture',datasetIds:['kb']});
+    assert.throws(()=>capabilityParameters(action,{...authorized,datasetIds:[]}),/超出工单/);
+    const denied=await propose('retrieve',{capabilities:[]},[retrieve]);
+    assert.equal(denied.kind,'clarification');
+    assert.match(denied.question,/手动.*知识检索/);
+    assert.equal((await propose('retrieve',{datasetIds:[]})).kind,'clarification');
+    assert.match((await propose('retrieve',{},[],{...catalog,capabilities:[]})).question,/尚未公布.*知识检索/);
+    assert.deepEqual((await propose('catalog',{},[list,retrieve])).config.capabilities,[list]);
+    assert.deepEqual((await propose('none')).config.capabilities,[]);
+  }finally{
+    if(before===undefined)delete process.env.MG_ASSEMBLY_IMAGE;else process.env.MG_ASSEMBLY_IMAGE=before;
+    await rm(workspacePath,{recursive:true,force:true});
+  }
 });
 
 test('read-tool fixtures follow the catalog result envelope and exact decoded fields in real and simulated mode',async()=>{

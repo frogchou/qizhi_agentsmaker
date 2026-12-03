@@ -35,6 +35,7 @@ class MiddleFixture:
 
     def __init__(self,role="test"):
         self.base=role
+        self.capabilities=[]
         self.catalog={k:[] for k in ("skills","mcp-tools","knowledge-bases")}
 
     def call(self,method,route):
@@ -44,7 +45,7 @@ class MiddleFixture:
                 raise rows
             return {"items":rows}
         assert (method,route)==("GET","contract")
-        return {"role":self.base,"apiVersion":1,"options":{"capabilities":[]},"agentRules":{"build":{"image":"fixture"}}}
+        return {"role":self.base,"apiVersion":1,"options":{"capabilities":self.capabilities},"agentRules":{"build":{"image":"fixture"}}}
 
 
 class ConversationTests(unittest.TestCase):
@@ -167,6 +168,50 @@ class ConversationTests(unittest.TestCase):
         self.http_call("PATCH",self.url,{"skills":None})
         self.message("draft","r3");self.studio.jobs.run()
         self.assertEqual(self.detail()["draft"]["config"]["skills"],["guide@1.0.0"])
+
+    def test_production_knowledge_contract_is_visible_reviewed_and_sealed(self):
+        read={"id":"knowledge.retrieve","agentId":"ragflow-knowledge","version":"1.1.0","effect":"read",
+              "inputSchema":{"type":"object","required":["query"]},"resultSchema":{"type":"object","required":["evidence"]},
+              "description":"检索已授权的知识库","connectionSecret":"not-public"}
+        self.studio.production.capabilities=[read]
+        self.studio.production.catalog["knowledge-bases"]=[{"id":"kb","available":True}]
+        options=self.http_call("GET","contract")[1]["options"]
+        self.assertEqual(options["datasets"][0]["availability"],{"test":False,"production":True})
+        entry=options["capabilities"][0]
+        self.assertEqual(entry["availability"],{"test":False,"production":True})
+        self.assertEqual(entry["resultSchema"],read["resultSchema"])
+        self.assertNotIn("connectionSecret",entry)
+        self.studio.test.capabilities=[{**read,"inputSchema":{"type":"string"}}]
+        self.assertEqual(self.studio.contract()["options"]["capabilities"][0]["availability"],
+                         {"test":False,"production":True,"conflict":True})
+        self.studio.test.capabilities=[]
+        def propose(data):
+            if data["action"]=="generate":
+                self.assertEqual(data["config"]["capabilities"],["knowledge.retrieve"])
+                self.assertEqual(data["config"]["datasetIds"],["kb"])
+                self.assertEqual(data["options"]["capabilities"][0]["inputSchema"],read["inputSchema"])
+                return self.engine(data)
+            return {"kind":"draft","config":{"description":"检索知识库","datasetIds":["kb"],"capabilities":["knowledge.retrieve"]}}
+        with patch("studio.engine",side_effect=propose):
+            self.message("检索所选知识库","knowledge");self.studio.jobs.run()
+            ready=self.detail()
+            self.assertEqual(ready["draft"]["config"]["capabilities"],["knowledge.retrieve"])
+            self.studio.production.capabilities=None
+            self.message("继续","missing-contract");self.studio.jobs.run()
+            interrupted=self.detail()
+            self.assertIn("已保留原选择",interrupted["latestOperation"]["message"])
+            self.assertEqual(interrupted["draft"]["config"]["capabilities"],["knowledge.retrieve"])
+            self.studio.production.capabilities=[read]
+            self.message("继续","restored-contract");self.studio.jobs.run()
+            ready=self.detail()
+            self.studio.production.capabilities=[{**read,"resultSchema":{"type":"string"}}]
+            _,op=self.http_call("POST",self.url+"/generate",{"revision":ready["revision"],"requestId":"changed-schema"})
+            self.studio.jobs.run()
+            self.assertIn("能力契约已改变",self.store.operation(op["operationId"])["message"])
+            self.studio.production.capabilities=[read]
+            _,op=self.http_call("POST",self.url+"/generate",{"revision":ready["revision"],"requestId":"same-schema"})
+            self.studio.jobs.run()
+            self.assertEqual(self.store.operation(op["operationId"])["state"],"completed")
 
     def message(self,text,request):
         return self.http_call("POST",self.url+"/messages",{"message":text,"requestId":request})

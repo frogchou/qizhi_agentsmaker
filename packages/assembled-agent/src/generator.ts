@@ -44,6 +44,7 @@ const partialBasics=Type.Object({editQuote:quotedText,displayName:quotedText,des
 const draftResponse=(mode?:boolean,editingCriteria=false,pending=false)=>Type.Object({kind:Type.Union([Type.Literal('clarification'),Type.Literal('answer'),Type.Literal('partial'),Type.Literal('draft')]),
   reply:Type.Union([Type.String(),Type.Null()]),question:Type.Union([Type.String(),Type.Null()]),
   inputBindings:Type.Optional(AssemblyInputBindings),
+  knowledgeUse:Type.Union([Type.Literal('retrieve'),Type.Literal('catalog'),Type.Literal('none')]),
   platformBlockerQuote:Type.Optional(quotedText),
   partialBasics:Type.Optional(Type.Union([partialBasics,Type.Null()])),
   ...(pending?{pendingResolutionQuote:Type.Optional(quotedText)}:{}),
@@ -134,6 +135,27 @@ function catalogSuggestions(config:AssemblyConfig,options:unknown):AssemblyConfi
   if(native.length) draft.nativeSkills=native; else delete draft.nativeSkills;
   return draft;
 }
+
+function knowledgeSelection(use:unknown,proposed:Record<string,unknown>,current:Record<string,unknown>,
+  overrides:Partial<Selection>|undefined,options:unknown):string|undefined {
+  const retrieve='knowledge.retrieve';
+  const choices=catalogSelections(proposed,options);
+  if(use==='catalog'||use==='none'){
+    // Do not add a retrieval grant to an unrelated change, or disturb a previous selection.
+    if(!overrides?.capabilities && !(Array.isArray(current.capabilities)&&current.capabilities.includes(retrieve)))
+      proposed.capabilities=choices.capabilities.filter(id=>id!==retrieve);
+    return;
+  }
+  if(use!=='retrieve'&&!choices.capabilities.includes(retrieve))return;
+  if(overrides?.capabilities && !overrides.capabilities.includes(retrieve))
+    return '当前手动选择的业务能力没有包含知识检索。要读取库内资料，请在业务能力中勾选知识检索（knowledge.retrieve），或告诉我改用哪种资料来源。';
+  if(!catalogSelections({capabilities:[retrieve]},options).capabilities.length)
+    return '当前可读取的中台合同尚未公布可用的知识检索能力（knowledge.retrieve）。要保留检索要求等待能力可用，还是改用你提供的资料？';
+  if(!(overrides?.datasetIds??choices.datasetIds).length)
+    return '读取库内资料需要至少一个可用的知识库。请在资源中选择允许检索的知识库，或指出可使用的其他资料来源。';
+  proposed.capabilities=[...new Set([...(overrides?.capabilities??choices.capabilities),retrieve])];
+  proposed.datasetIds=overrides?.datasetIds??choices.datasetIds;
+}
 function legacyPendingResource(pending:PendingRequirement,messages:unknown,options:unknown){
   if(pending.requirement!=='使用指定的外部资源'||!Array.isArray(messages)||!object(options))return;
   const at=messages.findLastIndex(m=>object(m)&&m.role==='assistant'&&typeof m.content==='string'&&
@@ -188,6 +210,7 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
     '信息足够时 kind=draft，question=null，config 填完整。displayName 是中文显示名。capability 是规划器使用的英文小写点分机器标识，如报价核对用 enterprise.quote.reconcile、库存比对用 enterprise.inventory.compare。该字段不得使用中文、空格或自然语言。每段以英文小写字母开头，可含数字或下划线，至少两段，不能以 platform. 开头。根据本次实际工作取名。',
     'agentId 用英文小写字母开头，以小写字母、数字和单个连字符组成，如 inventory-check。不要使用平台保留的 mg- 前缀。version 为不带前导零的三段数字，如 1.0.0。capabilities 是可选子能力，不得包含自身 capability。',
     '根据目录公布的用途、参数和执行环境，主动为需要的步骤选择匹配的 Skill、MCP 和知识库，填入 config 对应数组。用目录的精确 id（版本化资源 id@version）。resourceOverrides 中的类别是用户固定的选择，包括空数组；其他类别的建议由用户确认草稿后授权。availability 说明两端的实际可用性，只在正式端可用的资源可用于设计，说明测试端仍缺少它。工单中通过目标中台解析引用。工作流程应说明需要的输入、步骤和交付。',
+    'knowledgeUse 描述本轮草稿的完整流程。工单需要从中台知识库检索正文、证据或根据检索结果回答时填 retrieve；只列出库名、描述或保留引用时填 catalog；其他情况及纯咨询填 none。检索需要同时绑定所用的 datasetIds 和目录公布的业务能力 knowledge.retrieve。列目录本身不需要检索正文。业务能力的 inputSchema 和 resultSchema 是目标中台公布的工单契约，实际授权还按每份工单收窄。手动选择缺少所需权限时用日常语言向用户说明需要勾选哪项。',
     '用户明确要求在智能体包中内置脚本时，将每个要求的实际文件列入 config.bundledScriptPaths，放在 scripts/ 下。尊重指定的文件名；未命名时按用途命名。仅在工单中临时写代码的能力不要求随包交付脚本。',
     '需要在工单工作步骤中运行的随包脚本也列入 workOrderScriptPaths。仅随包交付文件时此数组为空。用户明确要求运行而当前工作模式或指定格式不支持时，请在答复中说明缺少的条件。',
     '保持用户原定的职责分工。用户只提供内容、由智能体据此分析或创作时，分析所得的题材、意境、结构及其他中间产物属于智能体的工作。不要把这些内容或可选偏好写成用户的必填输入。对没有指定的可选项采用原定默认值。',
@@ -210,6 +233,10 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
       const unresolved=pending&&!addressesPending(pending,response.pendingResolutionQuote,request)?pending:undefined;
       if((response.kind==='draft'||response.kind==='partial')&&asksOnly(request))
         throw new RuntimeContractError('用户在咨询。请直接回答问题并保留原草稿。');
+      if(response.kind==='draft'&&object(response.config)){
+        const question=knowledgeSelection(response.knowledgeUse,response.config,current,input.resourceOverrides,input.options);
+        if(question)return {kind:'clarification',question,basics:confirmedBasics(resumedBrief??request,basics)};
+      }
       if(response.kind==='draft'||response.kind==='clarification'){
         const scope=response.kind==='draft'&&object(response.config)&&input.resourceOverrides?
           {...current,...catalogSelections(response.config,input.options),...input.resourceOverrides}:current;
