@@ -140,6 +140,22 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(self.http_call("POST",self.url+"/messages",{"message":"x","requestId":"stale","revision":1})[0],409)
         self.assertEqual(self.http_call("PATCH",self.url,{"description":False})[0],400)
 
+    def test_detail_tracks_current_version_while_list_tracks_project(self):
+        _,first=self.message("clarify","v1")
+        self.studio.jobs.run()
+        _,second_version=self.http_call("PATCH",self.url,{"version":"2.0.0"})
+        self.assertIsNone(second_version["latestOperation"])
+        self.assertIsNone(self.detail()["latestOperationId"])
+        self.assertEqual(self.http_call("GET","agents")[1]["items"][0]["latestOperationId"],first["operationId"])
+
+        _,second=self.message("ask","v2")
+        self.assertEqual(self.detail()["latestOperation"]["state"],"queued")
+        self.studio.jobs.run()
+        self.http_call("PATCH",self.url,{"version":"1.0.0"})
+        self.assertEqual(self.detail()["latestOperationId"],first["operationId"])
+        latest=self.http_call("GET","agents")[1]["items"][0]["latestOperation"]
+        self.assertEqual((latest["operationId"],latest["version"]),(second["operationId"],"2.0.0"))
+
     def test_legacy_instruction_generation_and_database_upgrade(self):
         _,op=self.http_call("POST",self.url+"/generate",{"instruction":"make a report"})
         self.studio.jobs.run()
@@ -152,3 +168,12 @@ class ConversationTests(unittest.TestCase):
         reopened=Store(self.root)
         self.assertEqual(reopened.operation(op["operationId"])["kind"],"generate")
         self.assertEqual(reopened.get("reporter")["versions"][0]["packageDigest"],"b"*64)
+        with reopened.connection(True) as db:
+            db.execute("""INSERT INTO operations(id,agent,revision,instruction,state)
+                          VALUES('old-failed','reporter',1,'upgrade','failed')""")
+            db.execute("INSERT INTO operation_workspaces VALUES('old-failed',?,'[]')",("b"*64,))
+        latest=reopened.get("reporter")["latestOperation"]
+        self.assertEqual((latest["operationId"],latest["version"]),(op["operationId"],"1.0.0"))
+        self.assertIsNone(reopened.update("reporter",{"version":"2.0.0"})["latestOperation"])
+        latest=reopened.list()[0]["latestOperation"]
+        self.assertEqual((latest["operationId"],latest["version"]),("old-failed",None))

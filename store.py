@@ -88,9 +88,15 @@ class Store:
                 CASE WHEN r.digest IS NULL THEN 'candidate' ELSE 'pushed' END AS state,r.status AS releaseStatus,
                 (SELECT id FROM trials WHERE digest=c.digest ORDER BY rowid DESC LIMIT 1) AS trialId
             FROM candidates c LEFT JOIN releases r ON r.digest=c.digest WHERE c.agent=? ORDER BY c.rowid DESC""", (row["id"],))
-        op = db.execute("""SELECT o.id AS operationId,coalesce(a.kind,'generate') kind,a.version,o.state,o.message
-                           FROM operations o LEFT JOIN authoring_actions a ON a.operation=o.id WHERE o.agent=?
-                           ORDER BY o.rowid DESC LIMIT 1""",(row["id"],)).fetchone()
+        op = db.execute("""
+            SELECT o.id AS operationId, coalesce(a.kind,'generate') AS kind,
+                   coalesce(a.version,c.version) AS version, o.state, o.message
+            FROM operations o
+            LEFT JOIN authoring_actions a ON a.operation=o.id
+            LEFT JOIN candidates c ON c.agent=o.agent AND c.digest=o.digest
+            WHERE o.agent=:agent AND (:version IS NULL OR coalesce(a.version,c.version)=:version)
+            ORDER BY o.rowid DESC LIMIT 1
+        """, {"agent":row["id"], "version":row["version"] if detail else None}).fetchone()
         extra = {"messages":conversation.transcript(db,row["id"],row["version"]),
                  "draft":conversation.draft_view(db,row)} if detail else {}
         return {"agentId": row["id"], "version": row["version"], "displayName": row["name"], "description": row["description"],

@@ -10,7 +10,7 @@
 |---|---|
 | GET /health | 认证并核对 service、apiVersion。 |
 | GET /contract | 通过指定的测试中台读取能力目录、装配规则、事务与运行时声明。 |
-| GET /agents、GET /agents/{id} | 列表返回 items，包含 agentId、displayName、description、当前开发 version、revision、config、latestOperationId、latestOperation、versions。详情还包含当前版本的 messages 和 draft。历史候选由 packageDigest 标识。 |
+| GET /agents、GET /agents/{id} | 列表返回 items，包含 agentId、displayName、description、当前开发 version、revision、config、latestOperationId、latestOperation、versions。列表展示整个项目最近一次操作。详情展示当前版本的最近一次操作、messages 和 draft，该版本没有操作时 latestOperationId 和 latestOperation 均为 null。历史候选由 packageDigest 标识。旧操作可通过它生成的候选确定版本，版本无法确定的旧操作仅参与列表摘要。 |
 | POST /agents | 至少提供 displayName。客户端可指定稳定的 agentId 和 version；缺省时服务分配机器标识并使用 1.0.0。description 可以暂时为空，在对话中逐步形成。 |
 | PATCH /agents/{id} | 修改 displayName、description、version、skills、mcpTools、datasetIds、capabilities 或 useRuntimeNative。携带 revision 可检测并发覆盖。 |
 | DELETE /agents/{id} | 归档本地编辑项目。正式中台状态及封存历史保留。 |
