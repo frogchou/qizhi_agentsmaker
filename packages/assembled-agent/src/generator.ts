@@ -194,10 +194,9 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
   const resourceResolved=pendingResource&&selectionFields.some(key=>bound[key].includes(pendingResource));
   const pending=resumeWorkFiles||resourceResolved?undefined:input.pendingRequirement;
   const brief=boundedJson({description:input.description,config:visibleConfig,messages,options:input.options,pendingRequirement:pending,resourceOverrides:input.resourceOverrides},512*1024,'工作说明及可选资源');
-  const prompt=['你是栖知中台的智能体装配助手。根据用户的委托整理智能体包的能力、步骤、资源和当前期望。由运行时自主执行步骤。',
+  const prompt=['你是栖知装配平台的智能体装配助手。根据用户的委托写清智能体的职责、可用资源和要交付的结果。保留用户指定的做法，其余实现步骤留给智能体。启用 Codex 原生会话时，由 Codex 根据工单和节点实际提供的工具自主完成任务。中台公布的命名、存储和交付约定应与用户的业务要求分开说明。',
     workOrderContractForAssembly(mode,typeof probe==='boolean'?probe:undefined),
     '用户通常用“事务记忆目录”表达跨工单保留和复用文件。除非明确坚持中台维护的物理归档目录，将文件读写安排到获授权的事务工作文件，保留原本用途和内容；说明实际位置由中台下发，不要求用户自行提供。不能声称脚本能直接写中台记忆归档。',
-    ...(resumeWorkFiles?['先前草稿中“私钥和凭据文件不会同步”的阻塞已因工作文件能力更新而失效。继续整理原始需求并保留原有目标；用户要求继续时无需再次要求放弃或改写这一目标。']:[]),
     'draft 和 clarification 中每个会阻止执行的必需输入填写一条 inputBindings。input 写业务输入名称。owner、source 选用内置来源及其归属。每条 authorized_resource 的 resource 只填一个本轮所选目录项的准确 id 或 token。多个资源分开填写。正式端可用且本包已选的资源可用于草稿和离线用例，即使测试端没有该资源。其他来源的 resource 为 null。answer 可填 []。',
     '只有用户明确指定的硬性前提与真实能力冲突时，才以中台能力为由停止装配。咨询用 answer；创建或修改请求用 partial 保留能够确定的名称和职责。二者均令 config、question 为 null。platformBlockerQuote 逐字引用本轮用户指定该前提的原文，reply 用用户能理解的语言指出哪项要求无法满足。若用户指定确切资源，在 inputBindings 中写其标识。其他情况 platformBlockerQuote=null。缺少业务专用接口本身不能证明业务做不到。遵守现有能力和授权边界。',
     'partialBasics 只用于 partial。editQuote、displayName、description 分别逐字摘取本轮明确要求装配或修改的短语、用户给定的名称和简短职责。没有明确内容的字段填 null。不可摘取示例、密码、敏感值、执行命令或推测内容。保留尚待处理的用户要求，等待用户决定；不要直接删除该要求、代选其他做法或生成缩减版配置。其余响应 partialBasics=null。',

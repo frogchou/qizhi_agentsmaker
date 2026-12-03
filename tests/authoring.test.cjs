@@ -74,6 +74,27 @@ test('an unverified platform objection preserves the current brief for clarifica
   }
 });
 
+test('resuming a legacy draft sends the same instructions as a draft with no obsolete blocker',async()=>{
+  const {proposeConfig}=require('../packages/assembled-agent/src/generator.ts');
+  const workspacePath=await mkdtemp(join(tmpdir(),'studio-resume-'));
+  const prompts=[];
+  const runner={run:async({prompt})=>{
+    prompts.push(prompt);
+    return {lastMessage:JSON.stringify({kind:'answer',config:null,question:null,reply:'当前职责是整理月报。',inputBindings:[]})};
+  }};
+  const request={workspacePath,runner,description:'整理月报',messages:[{role:'user',content:'当前职责是什么？'}]};
+  try {
+    await proposeConfig(request);
+    await proposeConfig({...request,pendingRequirement:{requirement:'把文件直接保存到事务记忆目录',
+      reason:'事务记忆保存的是归档记录，脚本不能直接在其中写文件。事务工作文件可供后续工单继续编辑普通项目文件，检测到的私钥和凭据文件不会同步。'}});
+    assert.equal(prompts.length,2);
+    assert.equal(prompts[1],prompts[0]);
+    assert.doesNotMatch(prompts[0],/阻塞已因工作文件能力更新而失效/);
+  } finally {
+    await rm(workspacePath,{recursive:true,force:true});
+  }
+});
+
 test('workspace merges UTF-8 text with the project file policy and rejects collisions',()=>{
   const {files,skipped}=mergeWorkspace([],[
     {path:'business/notes.md',content:'核对'}, {path:'.env',content:'local'},
