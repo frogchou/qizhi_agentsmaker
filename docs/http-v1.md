@@ -9,10 +9,10 @@
 | 请求 | 请求和响应 |
 |---|---|
 | GET /health | 认证并核对 service、apiVersion。 |
-| GET /contract | 通过指定的测试中台读取能力目录、装配规则、事务与运行时声明。 |
+| GET /contract | 返回测试中台的装配规则和事务声明，以及测试、正式中台合并后的公开资源目录。 |
 | GET /agents、GET /agents/{id} | 列表返回 items，包含 agentId、displayName、description、当前开发 version、revision、config、latestOperationId、latestOperation、versions。列表展示整个项目最近一次操作。详情展示当前版本的最近一次操作、messages 和 draft，该版本没有操作时 latestOperationId 和 latestOperation 均为 null。历史候选由 packageDigest 标识。旧操作可通过它生成的候选确定版本，版本无法确定的旧操作仅参与列表摘要。 |
 | POST /agents | 至少提供 displayName。客户端可指定稳定的 agentId 和 version；缺省时服务分配机器标识并使用 1.0.0。description 可以暂时为空，在对话中逐步形成。 |
-| PATCH /agents/{id} | 修改 displayName、description、version、skills、mcpTools、datasetIds、capabilities 或 useRuntimeNative。携带 revision 可检测并发覆盖。 |
+| PATCH /agents/{id} | 修改 displayName、description、version、skills、mcpTools、datasetIds、capabilities 或 useRuntimeNative。资源数组固定该类选择，空数组固定为不用，null 交还助手建议，省略字段沿用已有决定。携带 revision 可检测并发覆盖。 |
 | DELETE /agents/{id} | 归档本地编辑项目。正式中台状态及封存历史保留。 |
 | GET /agents/{id}/workspace | 返回 agentId、revision、basePackageDigest、files、sourceFiles 和 skipped。可用查询参数 basePackageDigest 查看本工程较早的封包。 |
 | POST /agents/{id}/workspace | 传 revision 和 files，每项为 {path,content}。路径相对于导入资料根目录，同名文件替换，未提交的文件保留。成功返回更新后的工作区。旧修订返回 409。 |
@@ -33,7 +33,7 @@
 
 1. 创建或打开一个项目。把第一条消息发送到 `POST /agents/{id}/messages`，例如 `{"message":"我想做一个按月汇总报价的助手","requestId":"chat-1","revision":1}`。平台保存用户原文，按当前版本的已讨论配置、待确认要求、候选源码和已导入工作资料调用本机 Codex。发送消息无需 Docker。
 2. 轮询 `GET /operations/{operationId}`。转为 `completed` 后重新读取项目。每条消息含 `role`、`content`、`operationId`、`version` 和 UTC `createdAt`。助手结果 `outcome` 可以是 `answer`（咨询）、`clarification`（澄清）、`partial`（已保存部分草稿与阻碍）或 `draft`（可核对的完整草稿）。回答助手的问题时，通过同一消息接口另发一轮。
-3. `draft` 返回 `state`、`config`、`question`、`pendingRequirement`、`basePackageDigest` 和 `canGenerate`。状态包含 `empty`、`clarification`、`partial`、`ready`、`stale`。待处理要求给出 `{requirement,reason}`。草稿就绪时可以向用户展示已商定的职责、流程和验收条件。用户确认后提交 `{"revision":当前修订号,"requestId":"generate-1"}`。服务直接用该轮草稿和所选基线生成候选并运行固定用例。企业资源权限沿用项目中显式保存的选择。
+3. `draft` 返回 `state`、`config`、`question`、`pendingRequirement`、`basePackageDigest` 和 `canGenerate`。状态包含 `empty`、`clarification`、`partial`、`ready`、`stale`。待处理要求给出 `{requirement,reason}`，已核实的特定资源要求也携带 `resource`。草稿就绪后可核对职责、流程、验收条件和选用的资源。用户提交 `{"revision":当前修订号,"requestId":"generate-1"}` 后，平台重新核对目录，使用草稿和所选基线生成候选并运行固定用例。
 4. 每个项目同时执行一个对话或生成作业。收到超时，用同一 `requestId` 及原始 JSON 参数重发可取回原操作；相同编号对应不同请求返回 409。生成确认必须带项目当前修订号。对于已失败或被服务重启中断的作业，用户可以刷新详情后用新编号继续。若作业期间另有编辑，助手回复标记 `stale`，较早草稿内容与当前编辑分别保留。
 
 当前开发版本的多轮消息按时间顺序保存在装配服务 SQLite；切换项目或关闭桌面后可以继续。已切换到其他目标版本的消息仍保存在原版本。模型接收本版本最近约 128 KiB 的对话，以及当前草稿与待确认要求。旧版 SQLite 打开时会增建对话记录，原有项目、生成记录、候选、试跑和回执继续可读。
@@ -46,9 +46,19 @@
 
 ## 两个中台之间的包流转
 
+### Skill、MCP 和知识库
+
+装配服务分别从测试和正式中台读取 `GET /v1/assembly-platform/resources/skills`、`mcp-tools` 和 `knowledge-bases`。桌面从统一合同的 `options.skills`、`options.mcpTools`、`options.datasets` 读取完整目录。Skill 和 MCP 的 `id` 是带版本的 token，知识库使用自身标识。每项有公开名称、说明和 `availability:{test,production,conflict?}`。两端可用性均可为 true、false 或 null，分别表示可用、已核实不可用和未知。同一版本在两端摘要不同时，目录优先展示正式端，标记 conflict 并将 test 设为 false。仅正式可用的资源可以生成候选，测试运行仍须测试中台拥有同一资源。
+
+`options.resourceCatalogStatus` 分别给出两端目录状态及 `unavailableCategories`。未配置正式中台时使用测试端目录。旧中台只有合同目录时可读取已有名称和说明，版本化资源需要可核实的摘要才能用于新封包。401、503 或知识库连接失败会显示未知。此前的选择保存在项目和草稿中。显式设置的离线装配读取同一对连接的缓存快照。
+
+助手根据实时说明建议已公布资源，项目详情 `draft.config` 展示本轮实际选择，`resourceOverrides` 仅列人工固定的类别。用户确认前，`draft.resourceReferences` 保存本次核对的 Skill/MCP 标识、版本和摘要。确认时摘要变化需要重新核对草稿。人工决定属于各自的项目，升级时以选定候选或本版本已讨论草稿为基础。历史已生成项目会保留已有非空资源选择；早期完整配置中的空数组缺少来源记录，升级后按可推荐处理。
+
+新包的 `resources.lock.json` 使用 `{"format":"platform-resource-refs/v1","skills":[{"id":"guide","version":"1.0.0","digest":"<sha256>"}],"mcpTools":[]}`。知识库标识保存在 `assembly.json.datasetIds`。固定用例使用公开参数契约和预设回执。真实工单在目标中台按其授权解析引用，Skill 正文、账号和连接配置保存在其所属中台。旧版随包资源格式仍可读取。
+
 测试和正式中台分别提供 `GET /v1/assembly-platform/contract`。返回的 apiVersion、role、options、agentRules、transactions 是运行时读取的协议。当前版本化接口说明在中台仓库 `docs/runbooks/assembly-platform-http-v1.md`。装配仓库通过 HTTP 消费它，不读取中台的数据库、工作目录或源码。
 
-1. 创建草稿并选取资源。生成时向测试中台获取资源锁，在本机使用 Codex 写业务逻辑，封存候选并检查固定用例。草稿可继续编辑，每个候选保留原摘要。
+1. 创建草稿并核对资源引用。在本机使用 Codex 写业务逻辑，封存候选并检查固定用例。草稿可继续编辑，每个候选保留原摘要。
 2. 向测试中台提交包、样例和可选附件。中台受控执行，事务记忆与共享工作文件取决于测试事务的实际授权。经认可后，测试中台将智能体、业务版本、摘要、试跑及工单编号、认可时间一并签名。
 3. 向正式中台提交同一候选及回执，得到 pending_review。工厂处理审核、自检、上线、下线及删除。重试正式推送可以取回原回执。装配服务不具备代替管理员审批的权限。
 

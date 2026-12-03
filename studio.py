@@ -11,6 +11,7 @@ from pathlib import Path
 
 from client import Middle
 import conversation
+from resource_catalog import apply_selection, merge_catalog, preserve_unknown_selections, read_catalog, resource_references
 from store import ApiError, DIGEST, SELECTIONS, Store, string
 from unpack import unpack_bytes
 
@@ -38,7 +39,7 @@ class Studio:
         self.jobs=ThreadPoolExecutor(max_workers=2,thread_name_prefix="assembly")
 
     def cached_authoring(self,lookup,fetch):
-        target=hashlib.sha256((self.test.base+"\0"+self.test.token).encode()).hexdigest()
+        target=hashlib.sha256(json.dumps([self.test.base,self.test.token,self.production.base,self.production.token]).encode()).hexdigest()
         if os.getenv("STUDIO_OFFLINE_AUTHORING")=="1":
             with self.store.connection() as db:
                 row=db.execute("SELECT payload FROM authoring_cache WHERE target=? AND lookup=?",(target,lookup)).fetchone()
@@ -52,16 +53,33 @@ class Studio:
         return value
 
     def contract(self):
-        contract=self.cached_authoring("contract",lambda: self.test.call("GET","contract"))
+        return self.cached_authoring("resource-catalog-v1",self._online_contract)
+
+    def _online_contract(self):
+        contract=self.test.call("GET","contract")
         if contract.get("apiVersion")!=1 or contract.get("role")!="test":
             raise ApiError(409,"目标须为兼容 v1 接口的测试中台")
-        return contract
+        configured=bool(self.production.base and self.production.token)
+        def production_catalog():
+            if configured:
+                try:
+                    identity=self.production.call("GET","contract")
+                    if identity.get("apiVersion")==1 and identity.get("role")=="production":
+                        return read_catalog(self.production,identity)
+                except ApiError:
+                    pass
+            return {}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            production=pool.submit(production_catalog)
+            options=merge_catalog(contract["options"],read_catalog(self.test,contract),production.result(),configured)
+        return {**contract,"options":options}
 
-    def resource_lock(self,config):
-        if not config["skills"] and not config["mcpTools"]:
-            return {"skills":[],"mcpTools":[]}
-        lookup="lock:"+json.dumps([config["skills"],config["mcpTools"]],separators=(",",":"))
-        return self.cached_authoring(lookup,lambda: self.test.call("POST","resource-lock",config))
+    def update(self,key,data):
+        requested={field:value for field in SELECTIONS if (value:=data.get(field)) and isinstance(value,list)
+                   and all(isinstance(item,str) for item in value)}
+        if requested:
+            apply_selection({},requested,self.contract()["options"])
+        return self.store.update(key,data)
 
     def candidate_dir(self, digest):
         if not isinstance(digest,str) or not DIGEST.fullmatch(digest):
@@ -144,6 +162,7 @@ class Studio:
         try:
             self._progress(op,"running","正在读取当前测试中台的装配能力")
             contract=self.contract()
+            preserve_unknown_selections(project,contract["options"])
             with tempfile.TemporaryDirectory(dir=self.store.root) as tmp:
                 work=Path(tmp)
                 candidate=work/"candidate"
@@ -155,15 +174,16 @@ class Studio:
                     config=project["draft"]["config"]
                 else:
                     self._progress(op,"running","本机 Codex 正在阅读本轮对话与草稿")
-                    proposal=engine({"action":"propose","work":tmp,"project":project,"messages":messages,"options":contract["options"],**context})
+                    proposal=engine({"action":"propose","work":tmp,"project":project,"messages":messages,"options":contract["options"],
+                                     "platformRules":{key:contract.get(key) for key in ("agentRules","transactions")},**context})
                     config=None
                     if proposal.get("kind")=="draft":
                         config={**proposal["config"], "agentId":project["agentId"],"version":project["version"],
                                 "displayName":project["displayName"],"useRuntimeNative":project["config"].get("useRuntimeNative",True),
                                 "acceptanceModel":"package_expectations"}
                         config.pop("nativeSkills",None)
-                        for field in SELECTIONS:
-                            config[field]=project["config"].get(field,[])
+                        config=apply_selection(config,project["resourceOverrides"],contract["options"])
+                        proposal["resourceReferences"]=resource_references(config,contract["options"])
                     if mode=="message":
                         with self.store.connection(True) as db:
                             conversation.finish_turn(db,op,project,proposal,config)
@@ -177,7 +197,9 @@ class Studio:
                 if not build:
                     raise ApiError(503,"测试中台尚未配置装配构建镜像")
                 self._progress(op,"running","正在根据工作说明生成候选并运行固定用例")
-                lock=self.resource_lock(config)
+                lock=resource_references(config,contract["options"])
+                if mode=="confirm" and (reviewed:=project["draft"].get("resourceReferences")) is not None and reviewed!=lock:
+                    raise ApiError(409,"已核对草稿的资源摘要已改变，请重新核对草稿后再生成")
                 sealed=engine({"action":"generate","config":config,"build":build,"resources":lock,"work":tmp,"path":str(candidate),
                                "instruction":project["instruction"],"options":contract["options"],**context})
                 digest=sealed["packageDigest"]
@@ -185,6 +207,9 @@ class Studio:
                     self.save_candidate(db,candidate,project["agentId"],project["version"],project["displayName"],digest)
                     changed=db.execute("UPDATE agents SET config=?,revision=revision+1 WHERE id=? AND revision=?",
                                (json.dumps(config,ensure_ascii=False),project["agentId"],project["revision"]))
+                    if changed.rowcount:
+                        db.execute("INSERT OR IGNORE INTO project_resource_overrides VALUES(?,?)",
+                                   (project["agentId"],json.dumps(project["resourceOverrides"])))
                     if mode=="confirm" and changed.rowcount:
                         db.execute("UPDATE authoring_drafts SET revision=revision+1 WHERE agent=? AND version=? AND revision=?",
                                    (project["agentId"],project["version"],project["revision"]))

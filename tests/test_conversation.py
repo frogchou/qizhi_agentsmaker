@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from server import Handler
-from studio import Store, Studio
+from studio import ApiError, Store, Studio
 
 
 class Queue:
@@ -28,12 +28,20 @@ class Queue:
 
 
 class MiddleFixture:
-    base="local"
     token="test"
 
+    def __init__(self,role="test"):
+        self.base=role
+        self.catalog={k:[] for k in ("skills","mcp-tools","knowledge-bases")}
+
     def call(self,method,route):
+        if route.startswith("resources/"):
+            rows=self.catalog[route.split("/")[1]]
+            if isinstance(rows,Exception):
+                raise rows
+            return {"items":rows}
         assert (method,route)==("GET","contract")
-        return {"role":"test","apiVersion":1,"options":{"capabilities":[]},"agentRules":{"build":{"image":"fixture"}}}
+        return {"role":self.base,"apiVersion":1,"options":{"capabilities":[]},"agentRules":{"build":{"image":"fixture"}}}
 
 
 class ConversationTests(unittest.TestCase):
@@ -42,7 +50,7 @@ class ConversationTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root=Path(self.tmp.name)
         self.store=Store(self.root)
-        self.studio=Studio(self.store,MiddleFixture(),MiddleFixture())
+        self.studio=Studio(self.store,MiddleFixture(),MiddleFixture("production"))
         self.studio.jobs.shutdown()
         self.studio.jobs=Queue()
         self.http=ThreadingHTTPServer(("127.0.0.1",0),Handler)
@@ -80,7 +88,61 @@ class ConversationTests(unittest.TestCase):
         if text=="block":return {"kind":"partial","basics":{"description":"制作报告"},"blocker":{"requirement":"指定输入","reason":"需要确认渠道"},"reply":"请选择。"}
         if text=="ask":return {"kind":"answer","reply":"这是当前设计。"}
         if text=="fail":raise RuntimeError("模型暂不可用")
-        return {"kind":"draft","config":{"workflow":"整理报告","description":"制作报告","criteria":["提供摘要"],"skills":["unauthorized"]},"reply":"请核对草稿。"}
+        return {"kind":"draft","config":{"workflow":"整理报告","description":"制作报告","criteria":["提供摘要"],
+                "skills":["guide@1.0.0","unauthorized"],"mcpTools":["lookup@1.0.0"],"datasetIds":["kb"]},"reply":"请核对草稿。"}
+
+    def test_public_dual_catalog_draft_pins_manual_override_and_confirmation(self):
+        formal=self.studio.production.catalog
+        formal["skills"]=[{"id":"guide@1.0.0","resourceId":"guide","version":"1.0.0","digest":"a"*64,"available":True,
+                           "description":"正式指南","content":"must-not-leak","files":["secret"]}]
+        formal["knowledge-bases"]=[{"id":"kb","available":True,"description":"资料","account":"must-not-leak"}]
+        tool={"id":"lookup@1.0.0","resourceId":"lookup","version":"1.0.0","digest":"b"*64,"available":True,
+              "effect":"read","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}
+        formal["mcp-tools"]=[tool]
+        self.studio.test.catalog["mcp-tools"]=[{**tool,"digest":"c"*64}]
+        options=self.http_call("GET","contract")[1]["options"]
+        self.assertNotIn("must-not-leak",json.dumps(options))
+        self.assertEqual(options["skills"][0]["availability"],{"test":False,"production":True})
+        self.assertEqual(options["mcpTools"][0]["availability"],{"test":False,"production":True,"conflict":True})
+        self.assertEqual(options["mcpTools"][0]["inputSchema"],tool["inputSchema"])
+        self.studio.test.catalog["skills"]=ApiError(503,"目录暂不可用")
+        unknown=self.http_call("GET","contract")[1]["options"]["skills"][0]["availability"]
+        self.assertEqual(unknown,{"test":None,"production":True})
+        self.studio.test.catalog["skills"]=[]
+        self.message("draft","r1");self.studio.jobs.run()
+        ready=self.detail()
+        self.assertEqual(ready["resourceOverrides"],{})
+        self.assertEqual(ready["draft"]["config"]["skills"],["guide@1.0.0"])
+        self.assertEqual(ready["draft"]["config"]["datasetIds"],["kb"])
+        self.assertIn("transactions",self.calls[-1]["platformRules"])
+        saved_skill=formal["skills"]
+        formal["skills"]=ApiError(503,"目录暂不可用")
+        self.message("draft","offline-directory");self.studio.jobs.run()
+        interrupted=self.detail()
+        self.assertEqual(interrupted["draft"]["config"]["skills"],["guide@1.0.0"])
+        self.assertIn("已保留原选择",interrupted["latestOperation"]["message"])
+        self.assertIn("skills",self.http_call("GET","contract")[1]["options"]["resourceCatalogStatus"]["production"]["unavailableCategories"])
+        formal["skills"]=saved_skill
+        self.message("draft","restored-directory");self.studio.jobs.run()
+        ready=self.detail()
+        formal["skills"][0]["digest"]="d"*64
+        _,op=self.http_call("POST",self.url+"/generate",{"revision":ready["revision"],"requestId":"changed-pin"})
+        self.studio.jobs.run()
+        self.assertIn("摘要已改变",self.store.operation(op["operationId"])["message"])
+        self.assertEqual(self.http_call("PATCH",self.url,{"skills":["wrong"]})[0],409)
+        self.assertEqual(self.http_call("PATCH",self.url,{"skills":[]})[1]["resourceOverrides"],{"skills":[]})
+        self.message("draft","r2");self.studio.jobs.run()
+        ready=self.detail()
+        self.assertEqual(ready["draft"]["config"]["skills"],[])
+        self.http_call("POST",self.url+"/generate",{"revision":ready["revision"],"requestId":"confirmed-pins"})
+        self.studio.jobs.run()
+        self.assertEqual(self.calls[-1]["resources"],{"format":"platform-resource-refs/v1","skills":[],
+                         "mcpTools":[{"id":"lookup","version":"1.0.0","digest":"b"*64}]})
+        other=self.http_call("POST","agents",{"agentId":"other","displayName":"其他项目"})[1]
+        self.assertEqual(other["resourceOverrides"],{})
+        self.http_call("PATCH",self.url,{"skills":None})
+        self.message("draft","r3");self.studio.jobs.run()
+        self.assertEqual(self.detail()["draft"]["config"]["skills"],["guide@1.0.0"])
 
     def message(self,text,request):
         return self.http_call("POST",self.url+"/messages",{"message":text,"requestId":request})

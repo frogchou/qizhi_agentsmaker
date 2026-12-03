@@ -24,7 +24,7 @@ python server.py
 | STUDIO_PRODUCTION_URL、STUDIO_PRODUCTION_KEY | 正式中台根地址及其装配服务凭据。 |
 | STUDIO_BIND、STUDIO_PORT | 默认 127.0.0.1、3020。跨机部署可配置监听地址及 HTTPS 反向代理。 |
 | STUDIO_DATA_DIR | 默认本项目 data/。SQLite 及封存候选存放在此，备份时先停止服务并保存整个目录。 |
-| STUDIO_OFFLINE_AUTHORING | 设为 1 时，装配读取当前测试地址和凭据对应的已缓存声明及资源锁。首次选择某个资源组合需要在线获取。测试和正式推送仍连接各自的中台。 |
+| STUDIO_OFFLINE_AUTHORING | 设为 1 时，装配读取当前测试、正式连接组合最近一次在线读取的公开目录和中台规则。试跑和正式推送仍连接各自的中台。 |
 
 启动后，用配置的桌面 Key 访问 `GET /v1/assembly/health`；应返回 `{"status":"ok","service":"qizhi-assembly-platform","apiVersion":1}`。中台有独立部署角色、资源目录和用于认可回执的签名配置。见[桌面和中台交互说明](docs/http-v1.md)。
 

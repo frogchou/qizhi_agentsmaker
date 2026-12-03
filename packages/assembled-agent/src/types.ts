@@ -41,6 +41,13 @@ export const ResourceLock = Type.Object({
   mcpTools:Type.Array(ToolPin,{maxItems:32}),
 },obj);
 export type AssemblyResources = Static<typeof ResourceLock>;
+export const ReferenceLock=Type.Object({format:Type.Literal('platform-resource-refs/v1'),
+  skills:Type.Array(Type.Object(pin,obj),{maxItems:32}),mcpTools:Type.Array(Type.Object(pin,obj),{maxItems:32})},obj);
+export type PlatformReferences=Static<typeof ReferenceLock>;
+export type AuthoringResources=AssemblyResources & {references?:PlatformReferences};
+export type PublicResourceOptions={skills?:{id:string;description?:string}[];mcpTools?:{
+  id:string;description?:string;effect?:'read'|'simulate'|'external_write';toolId?:string;simulationToolId?:string;
+  inputSchema?:Record<string,unknown>;outputSchema?:Record<string,unknown>}[]};
 const fieldHeader = {name:text(64),description:text(500)};
 const field = Type.Union([
   Type.Object({type:Type.Union(['string','integer','number','boolean','object','strings'].map(v=>Type.Literal(v))),...fieldHeader},obj),

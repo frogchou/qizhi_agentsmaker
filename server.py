@@ -101,7 +101,7 @@ class Handler(BaseHTTPRequestHandler):
             case ("POST",["agents",key,"workspace"]):
                 return studio.workspace(key,data)
             case ("PATCH",["agents",key]):
-                return studio.store.update(key,data)
+                return studio.update(key,data)
             case ("DELETE",["agents",key]):
                 return studio.store.archive(key)
             case ("POST",["agents",key,"generate"]):

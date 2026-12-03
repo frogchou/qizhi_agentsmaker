@@ -1,0 +1,68 @@
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const {mkdtemp,rm}=require('node:fs/promises');
+const {tmpdir}=require('node:os');
+const {join}=require('node:path');
+const {checkedResources,compile,executableSnapshot,readSnapshot,seal}=require('../packages/assembled-agent/src/package.ts');
+const {proposeConfig}=require('../packages/assembled-agent/src/generator.ts');
+const {skillBundleDigest}=require('../packages/codex-runtime/src/assembly-resources-skill.ts');
+
+const pin={id:'guide',version:'1.0.0',digest:'a'.repeat(64)};
+const lookup={id:'lookup',version:'1.0.0',digest:'b'.repeat(64)};
+const config={agentId:'text-check',version:'1.0.0',displayName:'文本检查',capability:'text.check',description:'核对文字',workflow:'整理报告',
+  criteria:[],skills:['guide@1.0.0'],mcpTools:['lookup@1.0.0'],datasetIds:[],capabilities:[]};
+const refs={format:'platform-resource-refs/v1',skills:[pin],mcpTools:[lookup]};
+const options={skills:[{id:'guide@1.0.0',description:'公开目录说明'}],mcpTools:[{id:'lookup@1.0.0',description:'核对文本',effect:'read',toolId:'text_lookup',
+  inputSchema:{type:'object',properties:{text:{type:'string'}}}}]};
+
+test('reference archive contains only exact public pins and fixture checks use public tool schemas',async()=>{
+  const workspace=await mkdtemp(join(tmpdir(),'studio-resource-lock-'));
+  const before=process.env.MG_ASSEMBLY_IMAGE;
+  process.env.MG_ASSEMBLY_IMAGE='sha256:'+'a'.repeat(64);
+  try{
+    const preview=checkedResources(config,refs,options);
+    assert.equal(preview.skills[0].content,'公开目录说明');
+    assert.deepEqual(preview.mcpTools[0].inputSchema,options.mcpTools[0].inputSchema);
+    assert.throws(()=>checkedResources(config,{...refs,skills:[{...pin,content:'unexpected skill body'}]}));
+    assert.throws(()=>checkedResources({...config,skills:['other@1.0.0']},refs));
+    const path=join(workspace,'candidate');
+    const source='export function run(job){return {kind:"finish",output:{answer:job.input.brief}}}';
+    const generated={source,inputFields:[],resultFields:[{name:'answer',type:'string',description:'结果'}],cases:[]};
+    const {packageDigest}=await seal(path,config,preview,generated,compile(source));
+    const bytes=(await readSnapshot(path,packageDigest)).get('resources.lock.json');
+    assert.deepEqual(JSON.parse(bytes.toString('utf8')),refs);
+    const snapshot=await executableSnapshot(path,packageDigest,options);
+    assert.equal(snapshot.resources.mcpTools[0].effect,'read');
+    assert.equal(snapshot.resources.mcpTools[0].toolId,'text_lookup');
+    const old={skills:[{...pin,content:'旧版本随包正文',digest:skillBundleDigest('旧版本随包正文')}],mcpTools:[]};
+    const oldDir=join(workspace,'legacy');
+    const legacy=await seal(oldDir,{...config,mcpTools:[]},old,generated,compile(source));
+    assert.deepEqual((await executableSnapshot(oldDir,legacy.packageDigest)).resources,old);
+  }finally{
+    if(before===undefined)delete process.env.MG_ASSEMBLY_IMAGE;else process.env.MG_ASSEMBLY_IMAGE=before;
+    await rm(workspace,{recursive:true,force:true});
+  }
+});
+
+test('a recommended public resource can be bound in the reviewed draft and releases its matching pending requirement',async()=>{
+  const workspacePath=await mkdtemp(join(tmpdir(),'studio-catalog-proposal-'));
+  const selection={input:'核对工具',owner:'platform',source:'authorized_resource',resource:'lookup@1.0.0'};
+  const response={kind:'draft',config,question:null,reply:'请确认核对工具',inputBindings:[selection]};
+  const runner={run:async()=>({lastMessage:JSON.stringify(response)})};
+  const base={description:'创建一个文本核对智能体',resourceOverrides:{},workspacePath,options,runner};
+  try{
+    const proposed=await proposeConfig({...base,config:{...config,skills:[],mcpTools:[]}});
+    assert.equal(proposed.kind,'draft');
+    assert.deepEqual(proposed.config.mcpTools,['lookup@1.0.0']);
+    const pending={requirement:'使用指定的外部资源',reason:'需要绑定核对工具',resource:'lookup@1.0.0'};
+    const restored=await proposeConfig({...base,config,pendingRequirement:pending,resourceOverrides:{mcpTools:config.mcpTools}});
+    assert.equal(restored.kind,'draft');
+    const legacy={requirement:pending.requirement,reason:pending.reason};
+    const messages=[{role:'user',content:'请创建一个智能体，必须使用 lookup@1.0.0。'},
+      {role:'assistant',content:legacy.requirement+'\n'+legacy.reason+'\n请确认。'},{role:'user',content:'继续整理'}];
+    assert.equal((await proposeConfig({...base,config,messages,pendingRequirement:legacy})).kind,'draft');
+    const withdrawn=await proposeConfig({...base,config:{...config,mcpTools:[]},pendingRequirement:pending,resourceOverrides:{mcpTools:[]}});
+    assert.equal(withdrawn.kind,'partial');
+    assert.equal(withdrawn.blocker.resource,'lookup@1.0.0');
+  }finally{await rm(workspacePath,{recursive:true,force:true});}
+});

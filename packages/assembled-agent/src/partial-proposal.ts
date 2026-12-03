@@ -3,7 +3,7 @@ import { workOrderCapabilities } from '../../agent-protocol/src/work-order-capab
 import { quotedRuntimeLimitation, requiresPhysicalMemoryDirectory } from './runtime-requirements.js';
 import { object } from './types.js';
 
-export type PendingRequirement={requirement:string;reason:string};
+export type PendingRequirement={requirement:string;reason:string;resource?:string};
 export type PartialProposal={kind:'partial';basics:{displayName?:string;description?:string};blocker:PendingRequirement;reply:string};
 
 /** This exact blocker was created when private transaction files could not sync.

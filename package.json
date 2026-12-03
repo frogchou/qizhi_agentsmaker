@@ -5,8 +5,8 @@
   "description": "栖知独立智能体装配平台",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test tests/authoring.test.cjs",
-    "test:engine": "node --import tsx --test tests/authoring.test.cjs"
+    "test": "node --import tsx --test tests/authoring.test.cjs tests/resource-authoring.test.cjs",
+    "test:engine": "npm test"
   },
   "dependencies": {
     "@sinclair/typebox": "0.34.52",

@@ -59,6 +59,7 @@ def finish_turn(db, op, project, proposal, config=None):
     if kind == "draft":
         text = proposal.get("reply") or f"已整理《{project['displayName']}》的职责、工作步骤和验收条件，可以确认生成。"
         draft.update(state="ready",config=config,question=None,pendingRequirement=None,requestedChange=project["instruction"])
+        draft["resourceReferences"]=proposal.get("resourceReferences")
     elif kind == "clarification":
         text = proposal["question"]
         draft.update(state="clarification",question=text)

@@ -5,6 +5,48 @@ import { runAssertions } from './packages/assembled-agent/src/examples.js';
 import type { PreviousCandidate } from './packages/assembled-agent/src/types.js';
 import { authoringWorkspace, mergeWorkspace } from './workspace.js';
 
+function dialogueCatalog(options:Record<string,any>,config:Record<string,any>,messages:{content:string}[]){
+  const result={...options};
+  const important=new Set<object>();
+  const categories=['skills','mcpTools','datasets','capabilities'];
+  for(const [category,field] of [['skills','skills'],['mcpTools','mcpTools'],['datasets','datasetIds'],['capabilities','capabilities']]){
+    const selected=new Set(config[field]??[]);
+    result[category]=(options[category]??[]).map((item:Record<string,any>)=>{
+      const {id,label,name,version,description,effect,available,availability,toolId,inputSchema,outputSchema}=item;
+      const request=messages.at(-1)?.content??'';
+      const named=request.includes(id)||Boolean((label||name)&&request.includes(label||name));
+      const text=typeof description==='string'&&!selected.has(id)&&!named&&description.length>320?description.slice(0,320)+'…':description;
+      const row={id,label:label??name,version,description:text,effect,available,availability,
+        ...(category==='mcpTools'&&(selected.has(id)||named)&&{toolId,inputSchema,outputSchema})};
+      if(selected.has(id)||named)important.add(row);
+      return row;
+    });
+  }
+  // Keep large catalogs browsable in the desktop. The dialogue receives all summaries when they fit,
+  // then prioritizes current bindings and resources explicitly named in the latest message.
+  const bytes=(value:unknown)=>Buffer.byteLength(JSON.stringify(value));
+  const budget=192*1024;
+  if(categories.reduce((sum,key)=>sum+bytes(result[key]),0)>budget){
+    const omitted:Record<string,number>={};
+    let remaining=budget;
+    const rows=categories.flatMap(key=>result[key].map((row:Record<string,unknown>)=>({key,row})));
+    rows.sort((a,b)=>Number(important.has(b.row))-Number(important.has(a.row)));
+    for(const key of categories)result[key]=[];
+    for(const {key,row} of rows){
+      let compact=important.has(row)?row:{...row,description:typeof row.description==='string'?row.description.slice(0,80):undefined};
+      if(important.has(row)&&bytes(compact)+1>remaining){
+        const {inputSchema,outputSchema,...summary}=row;
+        compact={...summary,schemasOmitted:Boolean(inputSchema||outputSchema)};
+      }
+      const cost=bytes(compact)+1;
+      if(cost<=remaining){result[key].push(compact);remaining-=cost;}
+      else omitted[key]=(omitted[key]??0)+1;
+    }
+    if(Object.keys(omitted).length)result.catalogOmissions={counts:omitted,note:'目录较大，本轮保留已选和点名资源。可在桌面查看完整目录或提供所需资源的标识。'};
+  }
+  return result;
+}
+
 async function main(){
   const buffers:Buffer[]=[];
   for await(const chunk of process.stdin) buffers.push(Buffer.from(chunk));
@@ -22,15 +64,17 @@ async function main(){
   const {workspace,snapshot,sourceFiles}=await authoringWorkspace(key,input.materials??[],input.previous);
   if(input.action==='workspaceSources') return sourceFiles;
   if(input.action==='propose') {
-    const options={...input.options,capabilities:input.options.capabilities.map(
-      ({id,label,description,effect,version}:Record<string,unknown>)=>({id,label,description,effect,version}))};
     const project=input.project;
     const description=project.description||input.messages?.filter((m:{role:string})=>m.role==='user').at(-1)?.content||'';
-    const choices=Object.fromEntries(['skills','mcpTools','capabilities','datasetIds','useRuntimeNative']
-      .filter(k=>Object.hasOwn(project.config??{},k)).map(k=>[k,project.config[k]]));
-    return proposeConfig({description,messages:input.messages,pendingRequirement:project.draft?.pendingRequirement??undefined,
-      config:{useRuntimeNative:true,...project.config,...project.draft?.config,...choices,agentId:project.agentId,version:project.version,
-        displayName:project.displayName,description},options,workspacePath,workspace});
+    const choices={...project.resourceOverrides,...(typeof project.config?.useRuntimeNative==='boolean'&&{useRuntimeNative:project.config.useRuntimeNative})};
+    const prior=snapshot?JSON.parse(snapshot.get('assembly.json')!.toString('utf8')):undefined;
+    const useBaseline=prior&&(!project.draft?.config||project.draft.basePackageDigest!==input.previous.digest);
+    const baseline=useBaseline?Object.fromEntries(['skills','mcpTools','datasetIds','capabilities'].map(k=>[k,prior[k]??[]])):{};
+    const config={useRuntimeNative:true,...project.config,...project.draft?.config,...baseline,...choices,agentId:project.agentId,
+      version:project.version,displayName:project.displayName,description};
+    const options={...dialogueCatalog(input.options,config,input.messages??[]),platformContract:input.platformRules};
+    return proposeConfig({description,messages:input.messages,pendingRequirement:project.draft?.pendingRequirement??undefined,resourceOverrides:project.resourceOverrides,
+      config,options,workspacePath,workspace});
   }
   if(input.action!=='generate') throw new Error('未知装配操作');
   let previous:PreviousCandidate|undefined;
@@ -43,8 +87,8 @@ async function main(){
       feedback:input.instruction,assertions:[],findings:[]};
   }
   const sealed=await generateCandidate({workspacePath,workspace,config:input.config,packagePath:input.path,resources:input.resources,previous,
-    requestedChange:input.instruction,capabilityCatalog:input.options.capabilities,nativeAvailable:input.options.runtimeNative?.available});
-  const report=await runAssertions({packagePath:input.path,expectedDigest:sealed.packageDigest,workspacePath:join(workspacePath,'checks')});
+    requestedChange:input.instruction,capabilityCatalog:input.options.capabilities,resourceOptions:input.options,nativeAvailable:input.options.runtimeNative?.available});
+  const report=await runAssertions({packagePath:input.path,expectedDigest:sealed.packageDigest,workspacePath:join(workspacePath,'checks'),resourceOptions:input.options});
   const failed=report.filter(row=>row.required&&!row.passed);
   if(failed.length) throw new Error('固定用例未通过：'+failed.map(row=>row.name).join('、'));
   return {...sealed,report};

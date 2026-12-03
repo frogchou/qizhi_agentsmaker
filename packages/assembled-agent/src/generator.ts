@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { CodexCliRunner, type CodexRunner } from '../../codex-runtime/src/index.js';
 import { nativeImageCapabilityDescription } from '../../codex-runtime/src/image-limits.js';
 import { checkMandatoryRuntimeRequest, checkRuntimeRequirements, runtimeInputQuestionIssue, RuntimeContractError } from './runtime-requirements.js';
-import { AssemblyInputBindings, checkAssemblyInputBindings, checkedAssistantAnswer, UnverifiedPlatformObjection } from './assembly-input-bindings.js';
+import { AssemblyInputBindings, checkAssemblyInputBindings, checkedAssistantAnswer, unboundResource, UnverifiedPlatformObjection } from './assembly-input-bindings.js';
 import { addressesPending, asksOnly, assemblyEdit, confirmedBasics, obsoleteWorkFileBlocker, partialProposal, pendingFromReason, requestLimitation, type PartialProposal, type PendingRequirement } from './partial-proposal.js';
 import { workOrderContractForAssembly } from '../../agent-protocol/src/work-order-capabilities.js';
 import { EvidenceSchema } from '../../agent-protocol/src/schemas.js';
@@ -27,7 +27,7 @@ import { fixtureFields, inheritedFixedCases, versionFixedCases, type FixedCaseBa
 import { exhausted, generationLimit, readAttempt, saveAttempt, stopped, type GenerationAttempt } from './generation-attempts.js';
 import { failedTests, offlineCheck, repairFromOfflineCheck } from './generation-feedback.js';
 import { applyNativeEdits, applyWorkspacePatch, editableSource, NativeInstructionEdits, selectedNativeHandoff, selectedWorkspaceSource, SourcePatch, workspacePrompt, type AssemblyWorkspaceContext, type WorkspaceSourceAudit } from './draft-workspace-context.js';
-import { Config, Generated, object, packageExpectations, type AssemblyConfig, type AssemblyResources, type Example, type GeneratedAgency, type IsolatedTurn, type PreviousCandidate, type Progress, type RegressionRuntime } from './types.js';
+import { Config, Generated, object, packageExpectations, type AssemblyConfig, type AssemblyResources, type PlatformReferences, type PublicResourceOptions, type Example, type GeneratedAgency, type IsolatedTurn, type PreviousCandidate, type Progress, type RegressionRuntime } from './types.js';
 
 function imageToolContext() {
   let capability:string;
@@ -97,13 +97,16 @@ export async function scopedModel(input:{workspacePath:string;runner?:CodexRunne
     return lastMessage.trim();
   } finally { await Promise.all(imagePaths.map(path=>rm(path,{force:true}))); }
 }
-function catalogSuggestions(config:AssemblyConfig,options:unknown):AssemblyConfig {
+const selectionFields=['skills','mcpTools','datasetIds','capabilities'] as const;
+type Selection=Pick<AssemblyConfig,typeof selectionFields[number]>;
+function catalogSelections(config:Partial<Selection>,options:unknown):Selection {
   const catalog=object(options)?options:{};
-  const draft={...config};
-  for (const key of ['skills','mcpTools','datasetIds','capabilities'] as const) {
+  const draft:Selection={skills:[],mcpTools:[],datasetIds:[],capabilities:[]};
+  for (const key of selectionFields) {
     const entries=catalog[key==='datasetIds'?'datasets':key];
     const aliases=new Map<string,string[]>();
     for (const entry of Array.isArray(entries)?entries:[]) {
+      if(object(entry)&&entry.available===false)continue;
       const id=typeof entry==='string'?entry:object(entry)?entry.capability??entry.id:undefined;
       if (typeof id!=='string') continue;
       const pinned=(key==='skills' || key==='mcpTools') && object(entry);
@@ -116,17 +119,37 @@ function catalogSuggestions(config:AssemblyConfig,options:unknown):AssemblyConfi
         if (!existing.includes(token)) aliases.set(alias,[...existing,token]);
       }
     }
-    draft[key]=[...new Set(config[key].flatMap(id=>{
+    draft[key]=[...new Set((Array.isArray(config[key])?config[key]:[]).flatMap(id=>{
       const choices=aliases.get(id);
       return choices?.length===1?choices:[];
     }))];
   }
+  return draft;
+}
+function catalogSuggestions(config:AssemblyConfig,options:unknown):AssemblyConfig {
+  const catalog=object(options)?options:{};
+  const draft={...config,...catalogSelections(config,options)};
   const nativeCatalog=Array.isArray(catalog.nativeSkills)?catalog.nativeSkills:[];
   const native=(config.nativeSkills??[]).filter(id=>nativeCatalog.some(entry=>object(entry)&&entry.id===id));
   if(native.length) draft.nativeSkills=native; else delete draft.nativeSkills;
   return draft;
 }
-export async function proposeConfig(input:{description:string;config?:unknown;messages?:unknown;pendingRequirement?:PendingRequirement;options?:unknown;workspacePath:string;workspace?:AssemblyWorkspaceContext;runner?:CodexRunner;signal?:AbortSignal;onProgress?:Progress}):
+function legacyPendingResource(pending:PendingRequirement,messages:unknown,options:unknown){
+  if(pending.requirement!=='使用指定的外部资源'||!Array.isArray(messages)||!object(options))return;
+  const at=messages.findLastIndex(m=>object(m)&&m.role==='assistant'&&typeof m.content==='string'&&
+    m.content.startsWith(pending.requirement+'\n'+pending.reason+'\n'));
+  const original=at>0&&messages[at-1]?.role==='user'?messages[at-1].content:undefined;
+  if(typeof original!=='string')return;
+  // Old partial drafts did not record their resource ID. Recover it only from one explicitly named catalog entry.
+  const named=new Set<string>(original.match(/[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9._-]*/g)??[]);
+  for(const kind of ['skills','mcpTools','datasets','capabilities']){
+    for(const row of Array.isArray(options[kind])?options[kind]:[]){
+      if(object(row)&&typeof row.id==='string'&&original.includes(row.id))named.add(row.id);
+    }
+  }
+  if(named.size===1)return [...named][0];
+}
+export async function proposeConfig(input:{description:string;config?:unknown;messages?:unknown;pendingRequirement?:PendingRequirement;resourceOverrides?:Partial<Selection>;options?:unknown;workspacePath:string;workspace?:AssemblyWorkspaceContext;runner?:CodexRunner;signal?:AbortSignal;onProgress?:Progress}):
   Promise<AssistantResponse> {
   const messages=Array.isArray(input.messages)?input.messages.filter(object).filter(m=>!m.sourceRunId).map(({role,content})=>({role,content})):input.messages;
   const current=object(input.config)?input.config:{};
@@ -143,8 +166,11 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
   const {criterionPolicies:legacyPolicies,acceptanceModel:savedModel,...visibleConfig}=current;
   const userRequests=[input.description,...(Array.isArray(messages)?messages.filter(object).filter(m=>m.role==='user').map(m=>m.content).filter((v):v is string=>typeof v==='string'):[])];
   const resumeWorkFiles=obsoleteWorkFileBlocker(input.pendingRequirement,userRequests);
-  const pending=resumeWorkFiles?undefined:input.pendingRequirement;
-  const brief=boundedJson({description:input.description,config:visibleConfig,messages,options:input.options,pendingRequirement:pending},512*1024,'工作说明及可选资源');
+  const bound=catalogSelections(current,input.options);
+  const pendingResource=input.pendingRequirement&&(input.pendingRequirement.resource??legacyPendingResource(input.pendingRequirement,messages,input.options));
+  const resourceResolved=pendingResource&&selectionFields.some(key=>bound[key].includes(pendingResource));
+  const pending=resumeWorkFiles||resourceResolved?undefined:input.pendingRequirement;
+  const brief=boundedJson({description:input.description,config:visibleConfig,messages,options:input.options,pendingRequirement:pending,resourceOverrides:input.resourceOverrides},512*1024,'工作说明及可选资源');
   const prompt=['你是栖知中台的智能体装配助手。根据用户的委托整理智能体包的能力、步骤、资源和当前期望。由运行时自主执行步骤。',
     workOrderContractForAssembly(mode,typeof probe==='boolean'?probe:undefined),
     '用户通常用“事务记忆目录”表达跨工单保留和复用文件。除非明确坚持中台维护的物理归档目录，将文件读写安排到获授权的事务工作文件，保留原本用途和内容；说明实际位置由中台下发，不要求用户自行提供。不能声称脚本能直接写中台记忆归档。',
@@ -161,7 +187,7 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
     'criteria 用几句简短的话概括用户明确希望这个包做到什么。只保留当前委托承诺的结果；用途已说明期望时也可以填空数组。不引入额外行业规则、评分表、测试阶段或证明材料，不替运行时设计自检。',
     '信息足够时 kind=draft，question=null，config 填完整。displayName 是中文显示名。capability 是规划器使用的英文小写点分机器标识，如报价核对用 enterprise.quote.reconcile、库存比对用 enterprise.inventory.compare。该字段不得使用中文、空格或自然语言。每段以英文小写字母开头，可含数字或下划线，至少两段，不能以 platform. 开头。根据本次实际工作取名。',
     'agentId 用英文小写字母开头，以小写字母、数字和单个连字符组成，如 inventory-check。不要使用平台保留的 mg- 前缀。version 为不带前导零的三段数字，如 1.0.0。capabilities 是可选子能力，不得包含自身 capability。',
-    'resources 相关字段只能建议候选目录中存在的精确标识（精选资源 id@version）；未选知识库数组为空。保留已有手工决定。工作流程应说明需要的输入、工作步骤和预期交付。',
+    '根据目录公布的用途、参数和执行环境，主动为需要的步骤选择匹配的 Skill、MCP 和知识库，填入 config 对应数组。用目录的精确 id（版本化资源 id@version）。resourceOverrides 中的类别是用户固定的选择，包括空数组；其他类别的建议由用户确认草稿后授权。availability 说明两端的实际可用性，只在正式端可用的资源可用于设计，说明测试端仍缺少它。工单中通过目标中台解析引用。工作流程应说明需要的输入、步骤和交付。',
     '用户明确要求在智能体包中内置脚本时，将每个要求的实际文件列入 config.bundledScriptPaths，放在 scripts/ 下。尊重指定的文件名；未命名时按用途命名。仅在工单中临时写代码的能力不要求随包交付脚本。',
     '需要在工单工作步骤中运行的随包脚本也列入 workOrderScriptPaths。仅随包交付文件时此数组为空。用户明确要求运行而当前工作模式或指定格式不支持时，请在答复中说明缺少的条件。',
     '保持用户原定的职责分工。用户只提供内容、由智能体据此分析或创作时，分析所得的题材、意境、结构及其他中间产物属于智能体的工作。不要把这些内容或可选偏好写成用户的必填输入。对没有指定的可选项采用原定默认值。',
@@ -185,7 +211,9 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
       if((response.kind==='draft'||response.kind==='partial')&&asksOnly(request))
         throw new RuntimeContractError('用户在咨询。请直接回答问题并保留原草稿。');
       if(response.kind==='draft'||response.kind==='clarification'){
-        checkAssemblyInputBindings(response.inputBindings,current,typeof probe==='boolean'?probe:undefined,
+        const scope=response.kind==='draft'&&object(response.config)&&input.resourceOverrides?
+          {...current,...catalogSelections(response.config,input.options),...input.resourceOverrides}:current;
+        checkAssemblyInputBindings(response.inputBindings,scope,typeof probe==='boolean'?probe:undefined,
           response.kind==='draft'&&object(response.config)?response.config:undefined);
       }
       if (response.kind==='clarification' && typeof response.question==='string' && response.question.trim() && response.question.length<=4_000){
@@ -201,8 +229,14 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
           return partialProposal(request,basics,unresolved);
         const reason=checkedAssistantAnswer(reply,response.platformBlockerQuote,request,current,typeof probe==='boolean'?probe:undefined,response.inputBindings);
         const limitation=response.platformBlockerQuote?reason:requestLimitation(request);
-        if(editing && (limitation||unresolved))
-          return partialProposal(request,basics,unresolved??pendingFromReason(limitation!));
+        if(editing && (limitation||unresolved)){
+          const blocker=unresolved??pendingFromReason(limitation!);
+          if(!unresolved&&blocker.requirement==='使用指定的外部资源'){
+            const missing=unboundResource(response.platformBlockerQuote,current,response.inputBindings);
+            if(missing)blocker.resource=missing;
+          }
+          return partialProposal(request,basics,blocker);
+        }
         if(response.kind==='partial' && !limitation && !unresolved)
           throw new RuntimeContractError('部分草稿需要明确的用户硬性要求和当前已核实的限制。请依据当前能力整理工作说明。');
         if(response.kind==='partial' && unresolved && !editing)
@@ -273,11 +307,11 @@ export function skillContext(skills:Job['resources']['skills']) {
     } catch {return info;}
   })}:{})}));
 }
-export async function generateCandidate(input:{config:AssemblyConfig;workspacePath:string;workspace?:AssemblyWorkspaceContext;packagePath:string;resources:AssemblyResources;
+export async function generateCandidate(input:{config:AssemblyConfig;workspacePath:string;workspace?:AssemblyWorkspaceContext;packagePath:string;resources:AssemblyResources|PlatformReferences;resourceOptions?:PublicResourceOptions;
   previous?:PreviousCandidate;requestedChange?:string;resumedAuthor?:{operationId:string;body:string;checkedCases?:Example[]};priorOfflineCheck?:string;regressionCases?:string;regressionRuntime?:RegressionRuntime;operatorRegression?:OperatorRegressionAudit;operatorSource?:OperatorSource;persistAttempts?:boolean;optimizeFromTrial?:boolean;capabilityCatalog?:unknown;
   fixedCaseBase?:FixedCaseBase;keepFixedCaseNames?:string[];promoteFixedCase?:PromotedFixedCase;nativeAvailable?:boolean;
   signal?:AbortSignal;runner?:CodexRunner;isolated?:IsolatedTurn;onProgress?:Progress}) {
-  const config=checkedConfig(input.config), resources=checkedResources(config,input.resources);
+  const config=checkedConfig(input.config), resources=checkedResources(config,input.resources,input.resourceOptions);
   checkScriptInvocation(config,config.bundledScriptPaths??[],config.description,config.workflow,...config.criteria);
   checkRuntimeRequirements(config.workflow,...config.criteria);
   const saved=input.persistAttempts?await readAttempt(input.workspacePath):undefined;
@@ -547,7 +581,7 @@ export async function generateCandidate(input:{config:AssemblyConfig;workspacePa
         try{
           const sandbox=join(dir,'package');
           const bundle=await seal(sandbox,config,resources,generated,code,input.signal,capabilityCatalog,contracts,undefined,legacyKeys,legacyGrants);
-          const rows=await runAssertions({packagePath:sandbox,expectedDigest:bundle.packageDigest,workspacePath:dir,signal:input.signal,isolated:input.isolated,traceFixedRequests:!!audit.operatorRegression});
+          const rows=await runAssertions({packagePath:sandbox,expectedDigest:bundle.packageDigest,workspacePath:dir,signal:input.signal,isolated:input.isolated,resourceOptions:input.resourceOptions,traceFixedRequests:!!audit.operatorRegression});
           const failures=rows.filter(r=>r.required&&!r.passed);
           if(failures.length){
             if(failures.some(f=>f.platformLimit))stop='platform';
@@ -597,7 +631,7 @@ export async function generateCandidate(input:{config:AssemblyConfig;workspacePa
         const sealed=await seal(preview,config,resources,generated,code,input.signal,capabilityCatalog,contracts,audit,legacyKeys,legacyGrants);
         phase='离线交付测试';
         await progress('正在运行必需用例，核对程序的实际答复和交付文件。');
-        const report=await runAssertions({packagePath:preview,expectedDigest:sealed.packageDigest,workspacePath:temp,signal:input.signal,isolated:input.isolated});
+        const report=await runAssertions({packagePath:preview,expectedDigest:sealed.packageDigest,workspacePath:temp,signal:input.signal,isolated:input.isolated,resourceOptions:input.resourceOptions});
         const errors=report.filter(r=>r.required&&!r.passed);
         if(errors.length){
           const {check,unavailable}=offlineCheck(errors,generated.cases,baseline,generated.source);

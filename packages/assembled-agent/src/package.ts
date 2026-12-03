@@ -16,7 +16,7 @@ import type { Job } from './sdk.js';
 import { canonicalDirectory, hash, json, readRegular } from './files.js';
 import { checkedScripts, checkScriptPaths, scriptManifest, maxScriptBytes } from './script-files.js';
 import { containerProgram, installedWorkerDigests, lockedDockerTurn, pinnedImage } from './isolation.js';
-import { Config, ResourceLock, type AssemblyConfig, type AssemblyResources, type GeneratedAgency } from './types.js';
+import { Config, ReferenceLock, ResourceLock, type AssemblyConfig, type AuthoringResources, type PlatformReferences, type PublicResourceOptions, type GeneratedAgency } from './types.js';
 
 export { checkContract } from './business-contracts.js';
 export const sdkText = readFileSync(join(__dirname,'sdk.d.ts'),'utf8');
@@ -91,20 +91,30 @@ export function checkedConfig(value:unknown): AssemblyConfig {
   if (value.useRuntimeNative!==undefined && value.nativeSkills!==undefined) throw new Error('新版运行时开关和历史原生能力声明不能同时封存。');
   return value;
 }
-export function checkedResources(config:AssemblyConfig,lock:unknown):AssemblyResources {
-  if (!Value.Check(ResourceLock,lock)) throw new Error('候选所选的资源版本或摘要无效。');
-  if (lock.skills.some(skill=>skillBundleDigest(skill.content,skill.files)!==skill.digest))
+export function checkedResources(config:AssemblyConfig,lock:unknown,options?:PublicResourceOptions):AuthoringResources {
+  const refs=Value.Check(ReferenceLock,lock);
+  if (!refs&&!Value.Check(ResourceLock,lock)) throw new Error('候选所选的资源版本或摘要无效。');
+  if (!refs&&lock.skills.some(skill=>skillBundleDigest(skill.content,skill.files)!==skill.digest))
     throw new Error('Skill 正文或随包文件与已登记版本的 SHA-256 摘要不符。');
   for (const kind of ['skills','mcpTools'] as const) {
     const bindings=lock[kind];
     const matched=config[kind].map(token=>{
-      const named=bindings.filter(r=>r.id===token || r.id+'@'+r.version===token);
+      const named=bindings.filter(r=>!refs&&r.id===token || r.id+'@'+r.version===token);
       return named.length===1?named[0].id+'@'+named[0].version:undefined;
     });
     if (matched.includes(undefined) || new Set(matched).size!==bindings.length || matched.length!==bindings.length)
       throw new Error('候选资源与本修订的选择不匹配。');
   }
-  return lock;
+  if(!refs)return lock;
+  // Offline fixtures operate on public catalogue metadata. Actual resource content is resolved by the target middle platform.
+  const skills=lock.skills.map(pin=>({...pin,content:options?.skills?.find(row=>row.id===pin.id+'@'+pin.version)?.description??''}));
+  const mcpTools=lock.mcpTools.map(pin=>{
+    const item=options?.mcpTools?.find(row=>row.id===pin.id+'@'+pin.version);
+    return {...pin,toolId:item?.toolId??pin.id,effect:item?.effect??'external_write',
+      ...(item?.simulationToolId&&{simulationToolId:item.simulationToolId}),...(item?.description&&{description:item.description}),
+      ...(item?.inputSchema&&{inputSchema:item.inputSchema}),...(item?.outputSchema&&{outputSchema:item.outputSchema})};
+  });
+  return {references:lock,skills,mcpTools};
 }
 export function compile(source:string) {
   // Transpilation parses text using the installed compiler. No user configuration, plugin or source module is loaded.
@@ -131,7 +141,7 @@ export function compile(source:string) {
 export function trustedCommand() {
   return ['/qizhi/runtime/node_modules/.bin/tsx','/qizhi/runtime/packages/assembled-agent/src/main.ts'];
 }
-export async function seal(packagePath:string,config:AssemblyConfig,resources:AssemblyResources,generated:GeneratedAgency,code:string,
+export async function seal(packagePath:string,config:AssemblyConfig,resources:AuthoringResources|PlatformReferences,generated:GeneratedAgency,code:string,
   signal?:AbortSignal,capabilityCatalog:Job['resources']['catalog']=[],contracts=candidateContracts(generated),generality?:GeneralityAudit,
   nativeLegacyCases:ReadonlySet<string>=new Set(),legacyCaseGrants?:Record<string,string[]>) {
   const env = buildEnvironment();
@@ -144,7 +154,9 @@ export async function seal(packagePath:string,config:AssemblyConfig,resources:As
   const {inputSchema,resultSchema}=contracts;
   const scripts=checkedScripts(generated.scripts??[],config.bundledScriptPaths);
   const packageFiles=[...files,...scripts.map(s=>s.path)];
-  const contents:Record<string,string> = {'agent.yaml':stringify(manifest),'assembly.json':json(config),'resources.lock.json':json(resources),
+  const wireResources='references' in resources&&resources.references?resources.references:resources;
+  checkedResources(config,wireResources);
+  const contents:Record<string,string> = {'agent.yaml':stringify(manifest),'assembly.json':json(config),'resources.lock.json':json(wireResources),
     ...Object.fromEntries(scripts.map(s=>[s.path,s.content])),
     'build.json':json({...env,generator:'Codex CLI',target:'ES2022',language:'TypeScript',capabilityCatalog,generality,
       ...(scripts.length?{scripts:scripts.map(({path,sha256})=>({path,sha256}))}:{}),
@@ -217,7 +229,7 @@ export async function verifyCandidate(packagePath:string,expectedDigest:string):
 export async function sourceFiles(packagePath:string,expectedDigest?:string) {
   return [...await readSnapshot(packagePath,expectedDigest)].map(([path,bytes])=>({path,content:bytes.toString('utf8')}));
 }
-export async function executableSnapshot(packagePath:string,expectedDigest:string) {
+export async function executableSnapshot(packagePath:string,expectedDigest:string,resourceOptions?:PublicResourceOptions) {
   if (!/^[a-f0-9]{64}$/.test(expectedDigest)) throw new Error('未提供可信的候选摘要。');
   const data=await readSnapshot(packagePath,expectedDigest);
   const parse=(name:string)=>JSON.parse(data.get(name)!.toString('utf8'));
@@ -232,7 +244,7 @@ export async function executableSnapshot(packagePath:string,expectedDigest:strin
     || build.locks && (build.locks.compilerSha256!==compilerDigest || build.locks.sdkSha256!==sealedSdk || build.locks.nodeImage!==env.image))
     throw new Error('当前 SDK、编译器或执行镜像与候选封存的构建环境不一致。');
   const config=checkedConfig(parse('assembly.json'));
-  const resources=checkedResources(config,parse('resources.lock.json'));
+  const resources=checkedResources(config,parse('resources.lock.json'),resourceOptions);
   const migrations=(build.generality?.caseMigrations??[]) as NonNullable<GeneralityAudit['caseMigrations']>;
   const comparisons=migrations.filter(m=>m.requiresArtifact||m.original.expect.some(a=>a.path.startsWith('/artifacts/'))).map(m=>({name:m.caseName,peer:m.comparisonCase}));
   return {image:env.image,isolated:lockedDockerTurn(worker),code:data.get('dist/business.mjs')!.toString('utf8'),config,resources,comparisons,cases:parse('tests/cases.json') as GeneratedAgency['cases'],

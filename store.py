@@ -62,6 +62,8 @@ class Store:
                 CREATE TABLE IF NOT EXISTS authoring_cache (
                     target TEXT NOT NULL, lookup TEXT NOT NULL, payload TEXT NOT NULL,
                     PRIMARY KEY(target,lookup));
+                CREATE TABLE IF NOT EXISTS project_resource_overrides (
+                    agent TEXT PRIMARY KEY REFERENCES agents(id), choices TEXT NOT NULL);
             """+conversation.SCHEMA)
 
     @contextmanager
@@ -83,6 +85,11 @@ class Store:
         return row
 
     def view(self, row, db, detail=False):
+        config=json.loads(row["config"])
+        saved=db.execute("SELECT choices FROM project_resource_overrides WHERE agent=?",(row["id"],)).fetchone()
+        # Earlier releases wrote every array into a generated config, including automatic empty defaults.
+        overrides=json.loads(saved[0]) if saved else {k:config[k] for k in SELECTIONS
+                                                       if k in config and (config[k] or "workflow" not in config)}
         candidates = db.execute("""
             SELECT c.version,c.digest AS packageDigest,
                 CASE WHEN r.digest IS NULL THEN 'candidate' ELSE 'pushed' END AS state,r.status AS releaseStatus,
@@ -100,7 +107,7 @@ class Store:
         extra = {"messages":conversation.transcript(db,row["id"],row["version"]),
                  "draft":conversation.draft_view(db,row)} if detail else {}
         return {"agentId": row["id"], "version": row["version"], "displayName": row["name"], "description": row["description"],
-                "revision": row["revision"], "config": json.loads(row["config"]),
+                "revision": row["revision"], "config": config, "resourceOverrides":overrides,
                 "latestOperationId": op[0] if op else None, "latestOperation":dict(op) if op else None,
                 "versions": [dict(c) for c in candidates],**extra}
 
@@ -120,6 +127,7 @@ class Store:
                 raise ApiError(409, "该智能体标识已有开发记录")
             db.execute("INSERT INTO agents(id,name,version,description) VALUES(?,?,?,?)",
                        (key, string(data, "displayName", 160), string(identity, "version", 32, VERSION), description(data)))
+            db.execute("INSERT INTO project_resource_overrides VALUES(?,'{}')",(key,))
             return self.view(self.agent(key, db), db,True)
 
     def update(self, key, data):
@@ -128,20 +136,27 @@ class Store:
             if "revision" in data and data["revision"] != row["revision"]:
                 raise ApiError(409, "草稿已更新，请刷新后重试")
             current = self.view(row, db)
+            overrides=current["resourceOverrides"].copy()
             current.update(data)
             config = dict(json.loads(row["config"]))
             for field in SELECTIONS:
                 if field in data:
                     values = data[field]
+                    if values is None:
+                        overrides.pop(field,None)
+                        config.pop(field,None)
+                        continue
                     if not isinstance(values, list) or len(values)>128 or any(not isinstance(v,str) or not v or len(v)>240 for v in values):
                         raise ApiError(400, "资源选择无效")
                     config[field] = list(dict.fromkeys(values))
+                    overrides[field] = config[field]
             if "useRuntimeNative" in data:
                 if not isinstance(data["useRuntimeNative"], bool):
                     raise ApiError(400, "运行时开关无效")
                 config["useRuntimeNative"] = data["useRuntimeNative"]
             db.execute("UPDATE agents SET name=?,version=?,description=?,config=?,revision=revision+1 WHERE id=?",
                        (string(current,"displayName",160),string(current,"version",32,VERSION),description(current),json.dumps(config),key))
+            db.execute("INSERT OR REPLACE INTO project_resource_overrides VALUES(?,?)",(key,json.dumps(overrides)))
             return self.view(self.agent(key, db), db,True)
 
     def archive(self, key):

@@ -18,7 +18,9 @@ class Endpoint:
     def call(self,method,route,data=None):
         self.requests.append((method,route,data))
         if route=="contract":
-            return {"role":"test","apiVersion":1,"options":{},"transactions":{},"agentRules":{}}
+            return {"role":self.base,"apiVersion":1,"options":{},"transactions":{},"agentRules":{}}
+        if route.startswith("resources/"):
+            return {"items":[]}
         if route=="trials":
             return {"trialId":"test-run","taskId":"task","state":"assembly_preparing"}
         if route=="trials/test-run":
@@ -64,7 +66,7 @@ class WorkflowTests(unittest.TestCase):
         self.studio.contract()
         with patch.dict(os.environ,{"STUDIO_OFFLINE_AUTHORING":"1"}):
             self.assertEqual(self.studio.contract()["role"],"test")
-            self.assertEqual(len(self.test_api.requests),1)
+            self.assertEqual(len(self.test_api.requests),4)
             self.test_api.base="another-test-server"
             with self.assertRaises(ApiError):
                 self.studio.contract()

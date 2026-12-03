@@ -52,6 +52,13 @@ export function checkAssemblyInputBindings(raw:unknown,scope:BindingScope,native
  * A model-written explanation is not evidence for extra prerequisites. */
 export class UnverifiedPlatformObjection extends RuntimeContractError {}
 
+export function unboundResource(quote:unknown,scope:BindingScope,bindings:unknown){
+  if(typeof quote!=='string'||!Value.Check(AssemblyInputBindings,bindings))return;
+  const grants=selectedResources(scope);
+  return bindings.find(item=>item.source==='authorized_resource'&&item.owner==='platform'&&item.resource
+    &&quote.includes(item.resource)&&!grants.has(item.resource))?.resource??undefined;
+}
+
 export function checkedAssistantAnswer(reply:string,quote:unknown,request:string,scope:BindingScope,nativeAvailable?:boolean,bindings?:unknown) {
   const platform=/中台|平台|接口|工具|资源目录|运行时|\b(?:platform|api|tool|runtime)\b/iu;
   const blocked=/(?:无法|不能|不可|未能|不支持|本轮未|暂未|尚未|因此未|无法继续).{0,14}(?:装配|组装|封装|封存|生成|创建|实现|执行|运行|完成)|(?:装配|生成|封装).{0,12}(?:受阻|被阻塞)|(?:必须新增|必须先提供|只能依赖).{0,25}(?:专用接口|专属接口)|\b(?:cannot|unable to) (?:assemble|build|generate|implement|run|execute)\b/iu;
@@ -69,12 +76,7 @@ export function checkedAssistantAnswer(reply:string,quote:unknown,request:string
       throw new RuntimeContractError('引用的原句没有把该项列为当前必需条件。请按用户最新的要求整理。');
     if((scope.useRuntimeNative===false||nativeAvailable===false)&&/(?:使用|运行|启用|调用).{0,10}(?:原生会话|随包脚本)/u.test(quote))
       return '本单执行随包脚本需要已开启且可用的原生会话。'+(scope.useRuntimeNative===false?'本包当前关闭了原生会话。':'当前节点的原生运行时不可用。');
-    if(Value.Check(AssemblyInputBindings,bindings)){
-      const grants=selectedResources(scope);
-      const missing=bindings.find(item=>item.source==='authorized_resource'&&item.owner==='platform'&&item.resource
-        &&quote.includes(item.resource)&&!grants.has(item.resource));
-      if(missing)return '本包当前未绑定用户指定的外部资源。使用该资源前需要在装配时确认相应授权。';
-    }
+    if(unboundResource(quote,scope,bindings))return '本包当前未绑定用户指定的外部资源。使用该资源前需要在装配时确认相应授权。';
   }
   throw new UnverifiedPlatformObjection('装配助手尚未将所述阻塞对应到用户明确要求的接口和中台的实际限制。请按当前授权的文件、脚本和运行能力重新整理；确有业务前提时说明具体依据。');
 }
