@@ -20,6 +20,12 @@ from unpack import unpack_bytes
 ROOT = Path(__file__).resolve().parent
 
 
+def supports_role(contract, role):
+    roles = contract.get("supportedRoles")
+    return (contract.get("apiVersion") == 1 and contract.get("role") in ("test", "production")
+            and (contract["role"] == role or isinstance(roles, list) and role in roles))
+
+
 def engine(data,on_progress=None):
     # The authoring subprocess receives Codex's own login environment and no HTTP service keys.
     env = {k:v for k,v in os.environ.items() if not k.startswith("STUDIO_") and k != "MG_ASSEMBLY_PLATFORM_PROMOTION_KEY"}
@@ -97,14 +103,18 @@ class Studio:
 
     def _online_contract(self):
         contract=self.test.call("GET","contract")
-        if contract.get("apiVersion")!=1 or contract.get("role")!="test":
-            raise ApiError(409,"目标须为兼容 v1 接口的测试中台")
+        if not supports_role(contract,"test"):
+            raise ApiError(409,"目标中台须支持 v1 试跑接口")
         configured=bool(self.production.base and self.production.token)
+        if configured and (self.test.base,self.test.token)==(self.production.base,self.production.token):
+            catalog=read_catalog(self.test,contract)
+            options=merge_catalog(contract["options"],catalog,catalog if supports_role(contract,"production") else {},True)
+            return {**contract,"options":options}
         def production_catalog():
             if configured:
                 try:
                     identity=self.production.call("GET","contract")
-                    if identity.get("apiVersion")==1 and identity.get("role")=="production":
+                    if supports_role(identity,"production"):
                         return read_catalog(self.production,identity)
                 except ApiError:
                     pass

@@ -1,6 +1,6 @@
 # 栖知智能体装配平台
 
-本仓库独立运行装配服务。它保存开发中的智能体、调用操作系统安装的 Codex、运行随包固定用例，并把同一候选 ZIP 送到测试中台试跑、正式中台审核。栖知桌面的「智能体装配」使用本服务，「智能工厂」继续管理正式上线的版本。
+装配服务保存开发中的智能体、调用系统安装的 Codex、运行随包固定用例，并把候选 ZIP 交给中台试跑或送审。同一套中台可以承接这两项操作。栖知桌面的「智能体装配」使用本服务，「智能工厂」管理上线版本。
 
 ## 运行
 
@@ -20,11 +20,12 @@ python server.py
 | 环境变量 | 用途 |
 |---|---|
 | STUDIO_API_KEY | 桌面访问装配服务的独立 Bearer Key，配置在栖知的装配连接设置。 |
-| STUDIO_TEST_URL、STUDIO_TEST_KEY | 测试中台根地址及装配服务凭据。地址不加 /v1。 |
-| STUDIO_PRODUCTION_URL、STUDIO_PRODUCTION_KEY | 正式中台根地址及其装配服务凭据。 |
+| STUDIO_MIDDLE_URL、STUDIO_MIDDLE_KEY | 单套中台的根地址和装配集成凭据。例如 `http://127.0.0.1:3010`。试跑、资源查询和送审均使用这组配置。 |
+| STUDIO_TEST_URL、STUDIO_TEST_KEY | 分开部署时使用的试跑中台根地址和装配集成凭据。 |
+| STUDIO_PRODUCTION_URL、STUDIO_PRODUCTION_KEY | 分开部署时使用的送审中台根地址和装配集成凭据。 |
 | STUDIO_BIND、STUDIO_PORT | 默认 127.0.0.1、3020。跨机部署可配置监听地址及 HTTPS 反向代理。 |
 | STUDIO_DATA_DIR | 默认本项目 data/。SQLite 及封存候选存放在此，备份时先停止服务并保存整个目录。 |
-| STUDIO_OFFLINE_AUTHORING | 设为 1 时，装配读取当前测试、正式连接组合最近一次在线读取的公开目录和中台规则。试跑和正式推送仍连接各自的中台。 |
+| STUDIO_OFFLINE_AUTHORING | 设为 1 时，装配读取当前连接配置最近一次在线获取的公开目录和中台规则。试跑和送审仍需在线。 |
 
 启动后，用配置的桌面 Key 访问 `GET /v1/assembly/health`；应返回 `{"status":"ok","service":"qizhi-assembly-platform","apiVersion":1}`。中台有独立部署角色、资源目录和用于认可回执的签名配置。见[桌面和中台交互说明](docs/http-v1.md)。
 

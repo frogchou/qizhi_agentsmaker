@@ -1,6 +1,6 @@
 # 装配平台交互说明 v1
 
-桌面为装配平台保存单独地址和 Key，所有请求携带该目标的 Bearer 凭据。装配服务为测试和正式中台分别使用服务器侧配置的凭据，桌面不保管这两份集成 Key。
+桌面为装配平台保存单独地址和 Key，所有请求携带该目标的 Bearer 凭据。装配服务通过服务器侧的集成凭据连接中台。同一套中台可同时处理试跑和送审。
 
 ## 桌面接口
 
@@ -9,7 +9,7 @@
 | 请求 | 请求和响应 |
 |---|---|
 | GET /health | 认证并核对 service、apiVersion。 |
-| GET /contract | 返回测试中台的装配规则和事务声明，以及测试、正式中台合并后的公开资源目录。 |
+| GET /contract | 返回试跑使用的装配规则、事务声明和公开资源目录，其中每项资源都包含试跑和送审的可用状态。 |
 | GET /agents、GET /agents/{id} | 列表返回 items，包含 agentId、displayName、description、当前开发 version、revision、config、latestOperationId、latestOperation、versions。列表展示整个项目最近一次操作。详情展示当前版本的最近一次操作、messages 和 draft，该版本没有操作时 latestOperationId 和 latestOperation 均为 null。历史候选由 packageDigest 标识。旧操作可通过它生成的候选确定版本，版本无法确定的旧操作仅参与列表摘要。 |
 | POST /agents | 至少提供 displayName。客户端可指定稳定的 agentId 和 version；缺省时服务分配机器标识并使用 1.0.0。description 可以暂时为空，在对话中逐步形成。 |
 | PATCH /agents/{id} | 修改 displayName、description、version、skills、mcpTools、datasetIds、capabilities 或 useRuntimeNative。资源数组固定该类选择，空数组固定为不用，null 交还助手建议，省略字段沿用已有决定。携带 revision 可检测并发覆盖。 |
@@ -68,7 +68,7 @@
 
 MCP 的 `outputSchema` 描述标准回执的 `value.structuredContent`。目录可为文本中封装 JSON 的工具另行公布 `resultContract:{encoding:"json-text",path:["content",0,"text"],schema:…}`，路径相对于 `job.reply.value`。新引用包的固定用例会核验成功回执中的路径、JSON 和字段。只读工具的真实和模拟用例均核验；外部写入工具的独立模拟适配器使用自己的返回形状。
 
-测试和正式中台分别提供 `GET /v1/assembly-platform/contract`。返回的 apiVersion、role、options、agentRules、transactions 是运行时读取的协议。当前版本化接口说明在中台仓库 `docs/runbooks/assembly-platform-http-v1.md`。装配仓库通过 HTTP 消费它，不读取中台的数据库、工作目录或源码。
+装配服务读取中台的 `GET /v1/assembly-platform/contract`。单套实例在 v1 响应中声明 `role: "production"` 和 `supportedRoles: ["test", "production"]`。试跑和送审使用同一地址及集成凭据时，装配服务只读取一次公开目录。对于早期的分开部署，装配服务继续按各实例的 `role` 识别其用途。接口版本、资源、构建规则和事务能力详见中台仓库 `docs/runbooks/assembly-platform-http-v1.md`。
 
 1. 创建草稿并核对资源引用。在本机使用 Codex 写业务逻辑，封存候选并检查固定用例。草稿可继续编辑，每个候选保留原摘要。
 2. 用户可向测试中台提交包、样例和附件。事务记忆与共享工作文件取决于测试事务的实际授权。试跑通过验收后，测试中台可为智能体、业务版本、摘要、试跑及工单编号、认可时间签名。

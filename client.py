@@ -14,7 +14,8 @@ class NoRedirect(HTTPRedirectHandler):
 
 class Middle:
     def __init__(self, role):
-        prefix = "STUDIO_" + role.upper()
+        shared = os.getenv("STUDIO_MIDDLE_URL") or os.getenv("STUDIO_MIDDLE_KEY")
+        prefix = "STUDIO_MIDDLE" if shared else "STUDIO_" + role.upper()
         self.base = os.getenv(prefix+"_URL", "").rstrip("/")
         self.token = os.getenv(prefix+"_KEY", "")
         parsed = urlsplit(self.base)

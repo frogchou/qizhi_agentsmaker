@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from studio import ApiError, Store, Studio
+from client import Middle
 
 
 class Endpoint:
@@ -70,6 +71,45 @@ class WorkflowTests(unittest.TestCase):
             self.test_api.base="another-test-server"
             with self.assertRaises(ApiError):
                 self.studio.contract()
+
+    def test_one_middle_handles_trial_and_release_with_one_catalog_read(self):
+        middle = Endpoint("production")
+        original = middle.call
+        def call(method, route, data=None, **options):
+            result = original(method, route, data, **options)
+            if route == "contract":
+                result["supportedRoles"] = ["test", "production"]
+            return result
+        middle.call = call
+        studio = Studio(self.store, middle, middle)
+        contract = studio.contract()
+        self.assertEqual(contract["role"], "production")
+        self.assertEqual([route for _,route,_ in middle.requests].count("contract"), 1)
+        self.assertEqual(len([route for _,route,_ in middle.requests if route.startswith("resources/")]), 3)
+        status = contract["options"]["resourceCatalogStatus"]
+        self.assertEqual(status["test"],status["production"])
+        studio.start_trial("text-check",{"packageDigest":self.digest,"goal":"核对文字","requestId":"one"})
+        studio.trial("test-run",accept={})
+        self.assertEqual(studio.release("text-check",{"trialId":"test-run"})["status"], "pending_review")
+        self.assertEqual([route for _,route,_ in middle.requests][-3:], ["trials", "trials/test-run/accept", "releases"])
+
+    def test_production_only_contract_cannot_supply_trial_resources(self):
+        with self.assertRaises(ApiError) as blocked:
+            Studio(self.store,self.prod_api,self.prod_api).contract()
+        self.assertEqual(blocked.exception.status,409)
+
+    def test_one_middle_setting_routes_both_operations_and_keeps_credentials_paired(self):
+        env = {"STUDIO_MIDDLE_URL":"http://one/", "STUDIO_MIDDLE_KEY":"one-key",
+               "STUDIO_TEST_URL":"http://old-test", "STUDIO_TEST_KEY":"old-test-key",
+               "STUDIO_PRODUCTION_URL":"http://old-prod", "STUDIO_PRODUCTION_KEY":"old-prod-key"}
+        with patch.dict(os.environ,env,clear=True):
+            for role in ("test","production"):
+                config = Middle(role)
+                self.assertEqual((config.base,config.token),("http://one","one-key"))
+            del os.environ["STUDIO_MIDDLE_KEY"]
+            self.assertEqual(Middle("test").token,"")
+            del os.environ["STUDIO_MIDDLE_URL"]
+            self.assertEqual(Middle("production").base,"http://old-prod")
 
     def test_manual_submission_without_trial_is_pending_and_contains_no_receipt(self):
         request={"packageDigest":self.digest,"submissionMode":"manual_review"}
