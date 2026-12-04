@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
 import { proposeConfig, generateCandidate } from './packages/assembled-agent/src/generator.js';
-import { readSnapshot } from './packages/assembled-agent/src/package.js';
+import { editableNativeInstructions, readSnapshot } from './packages/assembled-agent/src/package.js';
 import { runAssertions } from './packages/assembled-agent/src/examples.js';
 import type { PreviousCandidate } from './packages/assembled-agent/src/types.js';
 import { authoringWorkspace, mergeWorkspace } from './workspace.js';
@@ -112,12 +112,12 @@ async function main(){
     const get=(name:string)=>snapshot.get(name)!.toString('utf8');
     const prior=JSON.parse(get('assembly.json')), build=JSON.parse(get('build.json'));
     previous={version:prior.version,packageDigest:input.previous.digest,source:get('src/business.ts'),cases:get('tests/cases.json'),
-      nativeInstructions:build.nativeInstructions,inputSchema:get('schemas/input.schema.json'),resultSchema:get('schemas/result.schema.json'),
+      nativeInstructions:editableNativeInstructions(build),inputSchema:get('schemas/input.schema.json'),resultSchema:get('schemas/result.schema.json'),
       scripts:[...snapshot].filter(([path])=>path.startsWith('scripts/')).map(([path,bytes])=>({path,content:bytes.toString('utf8')})),
       feedback:input.instruction,assertions:[],findings:[]};
   }
   const sealed=await generateCandidate({workspacePath,workspace,config:input.config,packagePath:input.path,resources:input.resources,previous,
-    requestedChange:input.instruction,capabilityCatalog:input.options.capabilities,resourceOptions:input.options,nativeAvailable:input.options.runtimeNative?.available,onProgress});
+    requestedChange:input.instruction,capabilityCatalog:input.options.capabilities,resourceOptions:input.options,manualResources:input.resourceOverrides,nativeAvailable:input.options.runtimeNative?.available,onProgress});
   onProgress?.('正在复跑封存版本的固定用例');
   const report=await runAssertions({packagePath:input.path,expectedDigest:sealed.packageDigest,workspacePath:join(workspacePath,'checks'),resourceOptions:input.options});
   const failed=report.filter(row=>row.required&&!row.passed);

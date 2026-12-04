@@ -17,6 +17,43 @@ const refs={format:'platform-resource-refs/v1',skills:[pin],mcpTools:[lookup]};
 const options={skills:[{id:'guide@1.0.0',digest:pin.digest,description:'公开目录说明'}],mcpTools:[{id:'lookup@1.0.0',digest:lookup.digest,description:'核对文本',effect:'read',toolId:'text_lookup',
   inputSchema:{type:'object',properties:{text:{type:'string'}}}}]};
 
+test('the sealed Codex handoff prefers only manual pins, and upgrades rebuild the guide',async()=>{
+  const {editableNativeInstructions}=require('../packages/assembled-agent/src/package.ts');
+  const {authoringWorkspace}=require('../workspace.ts');
+  const root=await mkdtemp(join(tmpdir(),'studio-preferences-'));
+  const old=process.env.MG_ASSEMBLY_IMAGE;
+  process.env.MG_ASSEMBLY_IMAGE='sha256:'+'a'.repeat(64);
+  const cfg={...config,useRuntimeNative:true};
+  const catalog={skills:[{...options.skills[0],label:'编排手册'}, {id:'other',description:'irrelevant entry'}],
+    mcpTools:[{...options.mcpTools[0],label:'文本核对',connectionKey:'private fixture'}]};
+  const source='export function run(job){return {kind:"finish",output:{answer:"done"}}}';
+  const generated={source,nativeInstructions:'核对材料 📝',inputFields:[],resultFields:[{name:'answer',description:'结果',type:'string'}],cases:[]};
+  try{
+    const resources=checkedResources(cfg,refs,catalog,{skills:cfg.skills,mcpTools:cfg.mcpTools});
+    const path=join(root,'v1');
+    const {packageDigest}=await seal(path,cfg,resources,generated,compile(source));
+    const snapshot=await executableSnapshot(path,packageDigest,catalog);
+    for(const word of ['优先使用','编排手册','公开目录说明','文本核对','核对文本','lookup@1.0.0'])
+      assert.ok(snapshot.nativeInstructions.includes(word),word);
+    assert.doesNotMatch(snapshot.nativeInstructions,/private fixture|irrelevant entry/);
+    const files=await readSnapshot(path,packageDigest);
+    assert.deepEqual(JSON.parse(files.get('resources.lock.json')),refs);
+    const business=editableNativeInstructions(JSON.parse(files.get('build.json')));
+    assert.equal(business,generated.nativeInstructions);
+    assert.equal((await authoringWorkspace(cfg.agentId,[],{digest:packageDigest,path})).sourceFiles
+      .find(f=>f.path==='agent/native-instructions.md').content,business);
+    assert.deepEqual(checkedResources(cfg,refs,catalog,{skills:cfg.skills}).preferences.map(p=>p.kind),['Skill']);
+    const next=join(root,'v2');
+    const empty=checkedResources(cfg,refs,catalog,{skills:[],mcpTools:[]});
+    const v2=await seal(next,cfg,empty,{...generated,nativeInstructions:business},compile(source));
+    assert.equal((await executableSnapshot(next,v2.packageDigest,catalog)).nativeInstructions,business);
+    assert.equal(editableNativeInstructions({nativeInstructions:'老版本'}),'老版本');
+  }finally{
+    if(old===undefined)delete process.env.MG_ASSEMBLY_IMAGE;else process.env.MG_ASSEMBLY_IMAGE=old;
+    await rm(root,{recursive:true,force:true});
+  }
+});
+
 test('reference archive contains only exact public pins and fixture checks use public tool schemas',async()=>{
   const workspace=await mkdtemp(join(tmpdir(),'studio-resource-lock-'));
   const before=process.env.MG_ASSEMBLY_IMAGE;

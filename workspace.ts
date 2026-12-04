@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { containsCredential, privateProjectPath } from './packages/agent-protocol/src/project-file-policy.js';
-import { readSnapshot } from './packages/assembled-agent/src/package.js';
+import { editableNativeInstructions, readSnapshot } from './packages/assembled-agent/src/package.js';
 import type { AssemblyWorkspaceContext } from './packages/assembled-agent/src/draft-workspace-context.js';
 
 export type Material={path:string;content:string};
@@ -65,7 +65,7 @@ export async function authoringWorkspace(key:string,materials:Material[],previou
     if(config.agentId!==key) throw new Error('所选候选不属于当前工程。');
     const exposed=new Set(['agent.yaml','src/business.ts','schemas/input.schema.json','schemas/result.schema.json','tests/cases.json']);
     for(const [path,bytes] of snapshot) if(exposed.has(path)||path.startsWith('scripts/')) sourceFiles.push({path:'agent/'+path,content:bytes.toString('utf8')});
-    const handoff=JSON.parse(snapshot.get('build.json')!.toString('utf8')).nativeInstructions;
+    const handoff=editableNativeInstructions(JSON.parse(snapshot.get('build.json')!.toString('utf8')));
     if(typeof handoff==='string' && handoff) sourceFiles.push({path:'agent/native-instructions.md',content:handoff});
   }
   const workspace:AssemblyWorkspaceContext={location:'assembly://agents/'+key+'/workspace',baseCandidateId:previous?.digest??null,

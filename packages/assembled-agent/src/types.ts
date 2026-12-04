@@ -45,10 +45,11 @@ export const ReferenceLock=Type.Object({format:Type.Literal('platform-resource-r
   skills:Type.Array(Type.Object(pin,obj),{maxItems:32}),mcpTools:Type.Array(Type.Object(pin,obj),{maxItems:32})},obj);
 export type PlatformReferences=Static<typeof ReferenceLock>;
 export type McpResultContract={encoding:'json-text';path:(string|number)[];schema:Record<string,unknown>};
-export type AuthoringResources=Omit<AssemblyResources,'mcpTools'> & {references?:PlatformReferences;
+export type ResourcePreference={kind:'Skill'|'MCP';reference:string;name:string;description:string;effect?:string};
+export type AuthoringResources=Omit<AssemblyResources,'mcpTools'> & {references?:PlatformReferences;preferences?:ResourcePreference[];
   mcpTools:(AssemblyResources['mcpTools'][number]&{resultContract?:McpResultContract})[]};
-export type PublicResourceOptions={skills?:{id:string;digest?:string;description?:string}[];mcpTools?:{
-  id:string;digest?:string;description?:string;effect?:'read'|'simulate'|'external_write';toolId?:string;simulationToolId?:string;
+export type PublicResourceOptions={skills?:{id:string;digest?:string;label?:string;description?:string}[];mcpTools?:{
+  id:string;digest?:string;label?:string;description?:string;effect?:'read'|'simulate'|'external_write';toolId?:string;simulationToolId?:string;
   inputSchema?:Record<string,unknown>;outputSchema?:Record<string,unknown>;resultContract?:McpResultContract}[]};
 const fieldHeader = {name:text(64),description:text(500)};
 const field = Type.Union([

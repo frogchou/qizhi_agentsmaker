@@ -147,6 +147,7 @@ class ConversationTests(unittest.TestCase):
         self.studio.jobs.run()
         self.assertEqual(self.calls[-1]["resources"],{"format":"platform-resource-refs/v1","skills":[],
                          "mcpTools":[{"id":"lookup","version":"1.0.0","digest":"b"*64}]})
+        self.assertEqual(self.calls[-1]["resourceOverrides"],{"skills":[]})
         # Replay in a new Studio process without these test/production connection settings.
         formal["mcp-tools"]=[{**tool,"effect":"external_write","digest":"f"*64}]
         self.studio.contract()

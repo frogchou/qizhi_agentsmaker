@@ -50,6 +50,8 @@
 
 ### Skill、MCP 和知识库
 
+桌面在「资源与权限」按两端目录展示公开名称、版本、用途和可用状态。用户勾选并保存后，新生成的原生版本将手动选择且与封存引用摘要匹配的 Skill、MCP 名称、版本和用途写入 `build.json.nativeInstructions`。需要工具时优先采用与工单匹配的勾选项，简单任务仍可直接作答。助手建议的其他资源保留原有授权语义。MCP 外部写入沿用工单确认与回执规则。升级版本时重新按当前勾选生成说明，已封存版本可按原摘要复现。Skill 正文、MCP 实现与连接凭据仍由目标中台管理。
+
 装配服务分别从测试和正式中台读取 `GET /v1/assembly-platform/resources/skills`、`mcp-tools` 和 `knowledge-bases`。桌面从统一合同的 `options.skills`、`options.mcpTools`、`options.datasets` 读取完整目录。Skill 和 MCP 的 `id` 是带版本的 token，知识库使用自身标识。每项有公开名称、说明和 `availability:{test,production,conflict?}`。两端可用性均可为 true、false 或 null，分别表示可用、已核实不可用和未知。同一版本在两端摘要不同时，目录优先展示正式端，标记 conflict 并将 test 设为 false。仅正式可用的资源可以生成候选，测试运行仍须测试中台拥有同一资源。
 
 `options.capabilities` 合并两端装配合同公布的业务能力，使用相同的 `availability`。每项保留能力标识、提供者 `agentId`、版本、调用效果、`inputSchema` 和 `resultSchema`（如果中台提供）。同一标识的提供者、版本、效果或输入输出契约有差异时展示正式合同并标记冲突。就绪草稿会保存本次选择的能力契约。在确认前契约发生变化时，需重新核对草稿。

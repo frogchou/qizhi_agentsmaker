@@ -258,7 +258,7 @@ class Studio:
                     raise ApiError(409,"已核对草稿的能力契约已改变，请重新核对草稿后再生成")
                 fixed_options=fixture_options(lock,contract["options"])
                 sealed=engine({"action":"generate","config":config,"build":build,"resources":lock,"work":tmp,"path":str(candidate),
-                               "instruction":project["instruction"],"options":contract["options"],**context},lambda msg:self._progress(op,"running",msg))
+                               "instruction":project["instruction"],"options":contract["options"],"resourceOverrides":project["resourceOverrides"],**context},lambda msg:self._progress(op,"running",msg))
                 digest=sealed["packageDigest"]
                 with self.store.connection(True) as db:
                     self.save_candidate(db,candidate,project["agentId"],project["version"],project["displayName"],digest)

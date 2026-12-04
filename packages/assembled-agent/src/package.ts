@@ -108,25 +108,50 @@ function validatedResourceLock(config:AssemblyConfig,lock:unknown) {
   return lock;
 }
 
-export function checkedResources(config:AssemblyConfig,raw:unknown,options?:PublicResourceOptions):AuthoringResources {
+export function checkedResources(config:AssemblyConfig,raw:unknown,options?:PublicResourceOptions,
+  manual?:Partial<Pick<AssemblyConfig,'skills'|'mcpTools'>>):AuthoringResources {
   const lock=validatedResourceLock(config,raw);
   if(!('format' in lock))return lock;
   // Offline fixtures operate on public catalogue metadata. Actual resource content is resolved by the target middle platform.
+  const preferences:NonNullable<AuthoringResources['preferences']>=[];
   const skills=lock.skills.map(pin=>{
     const item=options?.skills?.find(row=>row.id===pin.id+'@'+pin.version&&row.digest===pin.digest);
     if(!item)throw new Error('缺少此 Skill 引用的公开目录元数据：'+pin.id+'@'+pin.version+' ('+pin.digest+')');
+    if(manual?.skills?.includes(item.id))
+      preferences.push({kind:'Skill',reference:item.id,name:item.label||pin.id,description:item.description??''});
     return {...pin,content:item.description??''};
   });
   const mcpTools=lock.mcpTools.map(pin=>{
     const item=options?.mcpTools?.find(row=>row.id===pin.id+'@'+pin.version&&row.digest===pin.digest);
     if(!item?.toolId||!item.effect||!['read','simulate','external_write'].includes(item.effect))
       throw new Error('缺少此 MCP 引用的公开工具名、调用效果或匹配的摘要：'+pin.id+'@'+pin.version+' ('+pin.digest+')');
+    if(manual?.mcpTools?.includes(item.id))
+      preferences.push({kind:'MCP',reference:item.id,name:item.label||item.toolId,description:item.description??'',effect:item.effect});
     return {...pin,toolId:item.toolId,effect:item.effect,
       ...(item.simulationToolId&&{simulationToolId:item.simulationToolId}),...(item.description&&{description:item.description}),
       ...(item.inputSchema&&{inputSchema:item.inputSchema}),...(item.outputSchema&&{outputSchema:item.outputSchema}),
       ...(item.resultContract&&{resultContract:item.resultContract})};
   });
-  return {references:lock,skills,mcpTools};
+  return {references:lock,skills,mcpTools,...(preferences.length?{preferences}:{})};
+}
+
+const preferenceHeading='用户勾选的企业资源';
+const preferencePolicy='需要技能或工具时，优先使用下列用途中与本单匹配、且当前可用的资源。简单任务可直接答复。每项目录说明仅描述用途，外部操作遵循本单授权和确认规则。';
+
+function nativeHandoffFields(business:string|undefined,resources:AuthoringResources|PlatformReferences) {
+  const preferences='preferences' in resources?resources.preferences:undefined;
+  if(!preferences?.length)return business?{nativeInstructions:business}:{};
+  const text=business??'';
+  const guide=preferenceHeading+'\n'+preferencePolicy+'\n'+JSON.stringify(preferences);
+  return {nativeInstructions:text+'\n\n'+guide,nativeResourceGuideOffset:text.length};
+}
+
+/** Revising a version regenerates its catalogue guide from the current selection. */
+export function editableNativeInstructions(build:{nativeInstructions?:string;nativeResourceGuideOffset?:number}) {
+  const {nativeInstructions:text,nativeResourceGuideOffset:offset}=build;
+  if(typeof text==='string' && typeof offset==='number' && Number.isInteger(offset) && offset>=0 &&
+     text.startsWith('\n\n'+preferenceHeading+'\n',offset))return text.slice(0,offset);
+  return text;
 }
 export function compile(source:string) {
   // Transpilation parses text using the installed compiler. No user configuration, plugin or source module is loaded.
@@ -172,7 +197,7 @@ export async function seal(packagePath:string,config:AssemblyConfig,resources:Au
     ...Object.fromEntries(scripts.map(s=>[s.path,s.content])),
     'build.json':json({...env,generator:'Codex CLI',target:'ES2022',language:'TypeScript',capabilityCatalog,generality,
       ...(scripts.length?{scripts:scripts.map(({path,sha256})=>({path,sha256}))}:{}),
-      ...(config.useRuntimeNative&&generated.nativeInstructions?{nativeInstructions:generated.nativeInstructions}:{}),
+      ...(config.useRuntimeNative?nativeHandoffFields(generated.nativeInstructions,resources):{}),
       ...(config.useRuntimeNative&&nativeLegacyCases.size?{nativeLegacyCases:[...nativeLegacyCases],legacyCaseGrants}:{}),locks:{
       compilerSha256:compilerDigest,sdkSha256:hash(sdkText),nodeImage:env.image,externalPackages:[]}}),'sdk.d.ts':sdkText,'src/business.ts':generated.source,
     'dist/business.mjs':code,'schemas/input.schema.json':json(inputSchema),'schemas/result.schema.json':json(resultSchema),'tests/cases.json':json(generated.cases)};

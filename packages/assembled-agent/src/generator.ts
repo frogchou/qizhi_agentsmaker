@@ -221,6 +221,7 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
     ...(existing.length?['升级时沿用仍适用的用户期望。只有本轮用户明确要求替换或删除某条时，才在 criterionChanges 中填 previous（该条完整原文）、requestQuote（本轮用户原文中授权该项变更的连续引文）、replacement（新标准完整原文，若明确删除则为 null）。新增标准直接放入 config.criteria。无变更、答复或澄清时 criterionChanges=[]。']:[]),
     mode===undefined?'nativeSkills 是历史版本的必需原生能力清单。保留该版本的已确认需求及企业资源选择。':
       '用户已选择运行时原生会话'+(mode?'开启':'关闭')+'。该设置由中台保留。只需确定业务职责、流程和验收。开启时，实际执行会话按每份委托自主选择可用工具。企业资源按需要独立选择。',
+    '用户在资源目录中勾选的 Skill 和 MCP 代表工具偏好。根据公开用途描述判断是否适合本单，需要工具时优先使用匹配项。勾选不增加业务验收项，也不要求每单都调用。',
     '以下 JSON 是本次委托与目录数据。',brief,
     input.workspace?workspacePrompt(input.workspace,'assistant'):
       '本轮未提供草稿工作区文件清单。提及本地路径或文件名不能证明文件已导入或正文可见，需要时请用户提供所需内容。不要指引用户复制到模型临时目录。'].join('\n');
@@ -339,11 +340,11 @@ export function skillContext(skills:Job['resources']['skills']) {
     } catch {return info;}
   })}:{})}));
 }
-export async function generateCandidate(input:{config:AssemblyConfig;workspacePath:string;workspace?:AssemblyWorkspaceContext;packagePath:string;resources:AssemblyResources|PlatformReferences;resourceOptions?:PublicResourceOptions;
+export async function generateCandidate(input:{config:AssemblyConfig;workspacePath:string;workspace?:AssemblyWorkspaceContext;packagePath:string;resources:AssemblyResources|PlatformReferences;resourceOptions?:PublicResourceOptions;manualResources?:Partial<Pick<Selection,'skills'|'mcpTools'>>;
   previous?:PreviousCandidate;requestedChange?:string;resumedAuthor?:{operationId:string;body:string;checkedCases?:Example[]};priorOfflineCheck?:string;regressionCases?:string;regressionRuntime?:RegressionRuntime;operatorRegression?:OperatorRegressionAudit;operatorSource?:OperatorSource;persistAttempts?:boolean;optimizeFromTrial?:boolean;capabilityCatalog?:unknown;
   fixedCaseBase?:FixedCaseBase;keepFixedCaseNames?:string[];promoteFixedCase?:PromotedFixedCase;nativeAvailable?:boolean;
   signal?:AbortSignal;runner?:CodexRunner;isolated?:IsolatedTurn;onProgress?:Progress}) {
-  const config=checkedConfig(input.config), resources=checkedResources(config,input.resources,input.resourceOptions);
+  const config=checkedConfig(input.config), resources=checkedResources(config,input.resources,input.resourceOptions,input.manualResources);
   checkScriptInvocation(config,config.bundledScriptPaths??[],config.description,config.workflow,...config.criteria);
   checkRuntimeRequirements(config.workflow,...config.criteria);
   const saved=input.persistAttempts?await readAttempt(input.workspacePath):undefined;
@@ -371,7 +372,8 @@ export async function generateCandidate(input:{config:AssemblyConfig;workspacePa
   const validate=(candidate:GeneratedAgency)=>validateExamples(candidate,config.nativeSkills,native,legacyKeys,legacyGrants);
   const capabilityCatalog=publicCapabilityCatalog(input.capabilityCatalog,config.capabilities);
   buildEnvironment();
-  const confirmed=boundedJson({config,resources:{skills:skillContext(resources.skills),mcpTools:resources.mcpTools},capabilityCatalog,
+  const confirmed=boundedJson({config,resources:{skills:skillContext(resources.skills),mcpTools:resources.mcpTools,
+    ...(resources.preferences?.length && {userPreferences:resources.preferences,preferenceRule:'业务需要工具时优先选用用途匹配的勾选项。简单任务可直接完成。原生工单的勾选清单由装配平台在封存时附入交接说明，勿重复抄写或转成必做步骤。'})},capabilityCatalog,
     ...(native?{runtime:'每份工单由 Codex 原生会话执行，可按本次委托自主使用工具和已授权的企业资源。'}:{})},1_400_000,'候选工作说明与授权资源');
   let phase='读取历史版本',label='';
   const progress=(message:string)=>input.onProgress?.(label+message);
@@ -437,7 +439,7 @@ export async function generateCandidate(input:{config:AssemblyConfig;workspacePa
     editBase?'本次只修改工作区所选版本。sourcePatch.baseSha256 填下方 agent/src/business.ts 的 sha256。edits 是本次全部局部修改，每项 before 逐字引用原始可见源码里唯一且不重叠的最小片段，after 是替换文本；插入时连同原定位片段写回。所有定位均针对同一份原始源码，包括重试。只修改为实现本轮要求必须改变的位置，保留其他代码、行为和契约。只更新说明或用例时可返回 edits=[]。宿主负责合并，不接受另写的整份源码。':
       'source 填完整的业务源码。'+(sourceAudit?'独立诊断确认所选旧实现无法沿用，依照确认的工作说明重建并保持受保护的验收。':''),
     native?'原生会话会直接按需读取所选 Skill、使用企业 MCP、委托授权子能力或申请人工补充。已有回执和文件用于后处理。只有工作流程的确定性后续步骤确有需要才由业务代码另行申请步骤。':
-      '模型生成策略合适时返回 kind:model 及完整 prompt。明确使用所选的具体 Skill 正文与 MCP 工具。MCP 用 id=资源 id，返回回执在 reply.value，mode=real/simulated/unverified。需要资料时按步骤请求被授权的 capability，遵守 job.resources.catalog 的 inputSchema。授权范围不足或资料有歧义可向用户提问，答复在 reply.value.answer。不要用模型或样例虚构真实检索、发布、证据或回执。',
+      '模型生成策略合适时返回 kind:model 及完整 prompt。根据任务需要选择 Skill 和 MCP，优先使用用途匹配的用户勾选项。MCP 用 id=资源 id，返回回执在 reply.value，mode=real/simulated/unverified。需要资料时按步骤请求被授权的 capability，遵守 job.resources.catalog 的 inputSchema。授权范围不足或资料有歧义可向用户提问，答复在 reply.value.answer。不要用模型或样例虚构真实检索、发布、证据或回执。',
     ...(native?[
       '当前模式 useRuntimeNative=true。每份工单在作者代码之前启动真正的开放原生会话。它收到原始 brief、完整角色/流程/验收条件、授权附件、冻结的精选 Skill 及可用的企业工具，按任务自主决定是否使用工具。原生工具和已挂接的 MCP、子能力和人工补问均由宿主处理。程序不能选择固定入口工具、重发付费制作、将所有任务强制改为生图、用关键词路由或要求用户代写中间方案。',
       (inheritedHandoff?'宿主逐字保留所选版本的原生交接说明。': 'nativeInstructions 是随包封存给原生会话的简短业务交接说明。请写明需要的回复、精确字段和交付。')+'不要嵌入测试题材、素材和答案。job.native 含 text、artifacts 以及可选的 deliverables、deliveryIssue。用户需要文字时交付实际正文。会话生成最终文件时，请它在 JSON 回复的 deliverables 中只列最终文件，每项含 name，可附 sha256、derivedFrom（上游文件名或引用）、inspection（检查 JSON 文件名）、width、height、caption、layoutChecked:true。文件名可写 outputs/ 下的相对路径。检查 JSON 应写对应成品实际 sha256、bytes；PNG 加 decoded:true、format:"png"、width、height，如要求则附准确 caption 及 layoutChecked。检查 JSON 保存在原生会话 outputs/。只有本单的输入附件存在于 job.files。',
