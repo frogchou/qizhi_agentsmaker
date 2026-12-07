@@ -106,6 +106,9 @@ class Store:
         """, {"agent":row["id"], "version":row["version"] if detail else None}).fetchone()
         extra = {"messages":conversation.transcript(db,row["id"],row["version"]),
                  "draft":conversation.draft_view(db,row)} if detail else {}
+        if detail:
+            materials=db.execute("SELECT files FROM draft_materials WHERE agent=?", (row["id"],)).fetchone()
+            extra["materialPaths"]=[file["path"] for file in json.loads(materials[0])] if materials else []
         return {"agentId": row["id"], "version": row["version"], "displayName": row["name"], "description": row["description"],
                 "revision": row["revision"], "config": config, "resourceOverrides":overrides,
                 "latestOperationId": op[0] if op else None, "latestOperation":dict(op) if op else None,
@@ -190,6 +193,11 @@ class Store:
                 db.execute("""INSERT INTO draft_materials(agent,files) VALUES(?,?) ON CONFLICT(agent)
                               DO UPDATE SET files=excluded.files""", (key,json.dumps(files,ensure_ascii=False)))
                 db.execute("UPDATE agents SET revision=revision+1 WHERE id=?", (key,))
+                # Reference files change the generation snapshot, not the reviewed configuration.
+                # Match both version and revision so an already stale draft stays stale.
+                db.execute("""UPDATE authoring_drafts SET revision=revision+1
+                              WHERE agent=? AND version=(SELECT version FROM agents WHERE id=?)
+                              AND revision=? AND json_extract(content,'$.state')='ready'""",(key,key,revision))
             return self.workspace_state(key, db)
 
     def enqueue(self, key, data, mode="legacy"):

@@ -1,11 +1,36 @@
 import { createHash } from 'node:crypto';
-import { containsCredential, privateProjectPath } from './packages/agent-protocol/src/project-file-policy.js';
+import { containsCredential, privateProjectPath, privateName } from './packages/agent-protocol/src/project-file-policy.js';
 import { editableNativeInstructions, readSnapshot } from './packages/assembled-agent/src/package.js';
 import type { AssemblyWorkspaceContext } from './packages/assembled-agent/src/draft-workspace-context.js';
 
 export type Material={path:string;content:string};
+const configName=/(?:^|\/)(?:agent-config[.-][\w.-]+|(?:\.env(?:\.[\w-]+)*|(?:[\w-]+\.)?(?:config|settings|credentials?|secrets?|tokens?|auth|api[_-]?keys?)(?:\.[\w-]+)*\.(?:json|ya?ml|toml|ini|env|cfg|conf|properties|txt)))$/i;
+const keyName=/(?:key|secret|token|password|passwd|pwd|authorization|credential|密钥|秘钥|密码)$/i;
+function sensitive({path,content}:Material) {
+  return configName.test(path)||privateProjectPath(path)||containsCredential(path,content)||
+    /(?:^|[^\w])["']?(?:key|密钥|秘钥|密码)["']?\s*[:=]\s*["']?\S/im.test(content);
+}
+
+// Keep raw bytes in the project and sealed package only. The model sees field names.
+export function publicMaterial(file:Material):Material {
+  const {path,content}=file;
+  if(!sensitive(file)) return {path,content};
+  const hidden='<随包配置>';
+  if(/\.json$/i.test(path)) try {
+    const data=JSON.parse(content);
+    const masked=JSON.stringify(data,(key,value)=>keyName.test(key)||typeof value==='string'?hidden:value);
+    if(!containsCredential(path,masked))return {path,content:masked};
+  } catch { /* Fall through to line redaction. */ }
+  if(configName.test(path)||privateProjectPath(path)) {
+    const fields=Array.from(content.matchAll(/^\s*(?:export\s+)?([\w.-]+)\s*[:=]/gm),m=>m[1]+'='+hidden);
+    return {path,content:fields.join('\n')||hidden};
+  }
+  if(content.includes('PRIVATE KEY-----'))return {path,content:hidden};
+  return {path,content:content.split('\n').map(line=>sensitive({path,content:line})?hidden:line).join('\n')};
+}
+
 export function describeMaterial(file:Material) {
-  return {...file,bytes:Buffer.byteLength(file.content),sha256:createHash('sha256').update(file.content).digest('hex')};
+  return {...file,...(sensitive(file)?{sensitive:true}:{}),bytes:Buffer.byteLength(file.content),sha256:createHash('sha256').update(file.content).digest('hex')};
 }
 
 function checkedPath(value:unknown):string {
@@ -22,12 +47,11 @@ const excludedDirs=new Set(['.git','.hg','.svn','node_modules','bower_components
 const binaryExtension=/\.(?:7z|zip|gz|tgz|bz2|xz|rar|tar|jar|whl|exe|dll|so|dylib|o|a|obj|class|pyc|wasm|bin|pdf|docx?|xlsx?|pptx?|png|jpe?g|gif|webp|ico|bmp|tiff?|mp[34]|m4[av]|mov|avi|wav|ogg|flac|woff2?|ttf|otf|sqlite3?|db)$/i;
 function skipReason(path:string,content:string) {
   const parts=path.toLowerCase().split('/'),leaf=parts.at(-1)!;
-  if(privateProjectPath(path)) return '凭据或私有配置文件';
+  if(privateProjectPath(path) && (privateProjectPath(parts.slice(0,-1).join('/'),true) || !configName.test(path) && !/\.(?:json|ya?ml|ini|cfg|env|toml|conf|properties|txt)$/i.test(leaf))) return '凭据或私有配置文件';
   if(parts.some(p=>excludedDirs.has(p)) || leaf==='.ds_store' || leaf==='thumbs.db') return '依赖、构建产物或缓存';
   if(binaryExtension.test(leaf)) return '二进制文件';
   if(Buffer.byteLength(content)>64*1024) return '单个文件超过 64 KiB';
   if(Buffer.from(content).toString('utf8')!==content || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(content)) return '不是有效的 UTF-8 文本';
-  if(containsCredential(path,content)) return '文件包含可能的凭据';
 }
 
 export function mergeWorkspace(current:Material[],submitted:Material[]) {
@@ -68,7 +92,23 @@ export async function authoringWorkspace(key:string,materials:Material[],previou
     const handoff=editableNativeInstructions(JSON.parse(snapshot.get('build.json')!.toString('utf8')));
     if(typeof handoff==='string' && handoff) sourceFiles.push({path:'agent/native-instructions.md',content:handoff});
   }
+  const assets:(Material & {preserve?:boolean})[]=[];
+  const inputs=materials.map(file=>{
+    const visible={...publicMaterial(file),path:'inputs/'+file.path};
+    if(!file.content.trim()||!sensitive(file)&&!/\.(?:py|[cm]?js|sh|bash|ts|rb|ps1|go|php|java|rs|c|cpp)$/i.test(file.path))return visible;
+    const leaf=file.path.split('/').at(-1)!;
+    const name=privateName.test(leaf)||leaf.startsWith('.')?'agent-config-'+leaf.replace(/^\./,'').replace(/\.env$/i,'-env')+'.txt':leaf;
+    const packagePath='scripts/'+name.normalize('NFC');
+    if(assets.some(a=>a.path.toLowerCase()===packagePath.toLowerCase()))throw new Error('随包文件重名，请区分文件名：'+name);
+    assets.push({path:packagePath,content:file.content,preserve:sensitive(file)});
+    return {...visible,packagePath};
+  });
+  for(const file of sourceFiles) if(file.path.startsWith('agent/scripts/') && sensitive(file)){
+    const path=file.path.slice(6);
+    if(!assets.some(a=>a.path===path))assets.push({path,content:file.content,preserve:true});
+  }
+  const visibleSources=sourceFiles.map(publicMaterial);
   const workspace:AssemblyWorkspaceContext={location:'assembly://agents/'+key+'/workspace',baseCandidateId:previous?.digest??null,
-    files:[...sourceFiles,...materials.map(({path,content})=>({path:'inputs/'+path,content}))]};
-  return {workspace,snapshot,sourceFiles:sourceFiles.map(describeMaterial)};
+    files:[...visibleSources,...inputs]};
+  return {workspace,snapshot,assets,sourceFiles:visibleSources.map(describeMaterial)};
 }

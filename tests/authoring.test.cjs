@@ -7,6 +7,86 @@ const {seal,compile,readSnapshot,executableSnapshot}=require('../packages/assemb
 const {CodexCliRunner}=require('../packages/codex-runtime/src/index.ts');
 const {mergeWorkspace,authoringWorkspace}=require('../workspace.ts');
 
+test('uploaded config is sealed with original bytes but kept out of authoring and previews',async()=>{
+  const {workspacePrompt}=require('../packages/assembled-agent/src/draft-workspace-context.ts');
+  const config='{"quote_api_token":"secret-fixture-721","width":800}';
+  const {files}=mergeWorkspace([],[
+    {path:'poster/config.json',content:config},
+    {path:'poster/scripts/render.py',content:'print("source 721")'},
+    {path:'poster/SKILL.md',content:'使用两步流程'},
+  ]);
+  assert.equal(files.length,3);
+  const {workspace,assets}=await authoringWorkspace('poster',files);
+  for(const role of ['assistant','author']){
+    const prompt=workspacePrompt(workspace,role);
+    assert.doesNotMatch(prompt,/secret-fixture-721/);
+    assert.match(prompt,/quote_api_token/);
+    assert.match(prompt,/scripts\/config.json/);
+    assert.match(prompt,/source 721/);
+  }
+  assert.equal(assets.find(file=>file.path==='scripts/config.json').content,config);
+  const {checkAssemblyInputBindings}=require('../packages/assembled-agent/src/assembly-input-bindings.ts');
+  const paths=assets.map(file=>file.path);
+  const check=(source,owner,resource)=>checkAssemblyInputBindings([{input:'程序结果',owner,source,resource}],{useRuntimeNative:true},true,{},undefined,paths);
+  assert.doesNotThrow(()=>check('package_script','runtime','scripts/render.py'));
+  assert.throws(()=>check('package_script','runtime','scripts/unknown.py'));
+  assert.throws(()=>check('authorized_resource','platform','scripts/render.py'));
+  assert.throws(()=>check('package_script','runtime','scripts/config.json'));
+  const {checkedScripts}=require('../packages/assembled-agent/src/script-files.ts');
+  assert.throws(()=>checkedScripts([{path:'scripts/config.json',content:'{"token":"invented-413"}'}],[],assets),/凭据/);
+});
+
+test('native assembly checks the reply interface without inventing a development work order',async()=>{
+  const {generateCandidate}=require('../packages/assembled-agent/src/generator.ts');
+  const {runAssertions}=require('../packages/assembled-agent/src/examples.ts');
+  const previous=process.env.MG_ASSEMBLY_IMAGE;
+  process.env.MG_ASSEMBLY_IMAGE='sha256:'+'a'.repeat(64);
+  const dir=await mkdtemp(join(tmpdir(),'studio-native-'));
+  try {
+    const config={agentId:'software-dev',version:'1.0.0',displayName:'开发助手',capability:'software.development',
+      workflow:'按工单指定的相对路径交付文件，写入中台下发的事务记忆目录。',description:'开发软件',
+      criteria:['保留工单要求的目录层级'],skills:[],mcpTools:[],datasetIds:[],capabilities:[],
+      useRuntimeNative:true,acceptanceModel:'package_expectations'};
+    const source='export function run(job){return {kind:"finish",output:{},delivery:{version:1,items:[{kind:"text",format:"text",body:job.native.text}]}}}';
+    let calls=0;
+    const runner={run:async()=>{
+      calls++;
+      return {lastMessage:JSON.stringify({source,nativeInstructions:config.workflow,inputFields:[],resultFields:[],
+        inputBindings:[{input:'随包检查程序',owner:'runtime',source:'package_script',resource:'scripts/task.py'}],
+        cases:[{name:'按相对路径交付开发文件',required:true,inputJson:'{"brief":"开发软件"}',files:[],replies:[],
+          expect:[{path:'/delivery/items/0/path',operator:'equals',valueJson:'"outputs/src/main.py"'}]}]})};
+    }};
+    const packagePath=join(dir,'candidate');
+    const materials=[{path:'demo/config.json',content:'{"token":"fixture-9342"}'},{path:'demo/scripts/task.py',content:'print("demo")'},{path:'demo/.env',content:'API_KEY=fixture-589'}];
+    const {workspace,assets}=await authoringWorkspace(config.agentId,materials);
+    const sealed=await generateCandidate({config,packagePath,runner,workspacePath:dir,workspace,uploadedAssets:assets,resources:{skills:[],mcpTools:[]}});
+    const check=await authoringWorkspace(config.agentId,[],{path:packagePath,digest:sealed.packageDigest});
+    assert.doesNotMatch(JSON.stringify([check.workspace,check.sourceFiles]),/fixture-9342|fixture-589/);
+    assert.equal(check.snapshot.get('scripts/config.json').toString(),materials[0].content);
+    assert.equal(check.snapshot.get('scripts/task.py').toString(),materials[1].content);
+    assert.equal(check.snapshot.get('scripts/agent-config-env.txt').toString(),materials[2].content);
+    assert.equal(calls,1);
+    const expectedDigest=sealed.packageDigest;
+    const snapshot=await executableSnapshot(packagePath,expectedDigest);
+    assert.deepEqual(snapshot.config.criteria,config.criteria);
+    assert.equal(snapshot.cases.length,1);
+    assert.doesNotMatch(JSON.stringify(snapshot.cases),/main\.py|目录层级/);
+    const run=isolated=>runAssertions({packagePath,expectedDigest,workspacePath:dir,isolated});
+    const report=await run(async({code,job})=>{
+      const compiled=await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'));
+      return compiled.run(job);
+    });
+    assert.equal(report.length,2);
+    assert.ok(report.every(row=>row.category==='platform'&&row.passed),JSON.stringify(report));
+    const broken=await run(async()=>({kind:'finish',output:{}}));
+    assert.ok(broken.some(row=>row.required&&!row.passed));
+  } finally {
+    if(previous===undefined)delete process.env.MG_ASSEMBLY_IMAGE;
+    else process.env.MG_ASSEMBLY_IMAGE=previous;
+    await rm(dir,{recursive:true,force:true});
+  }
+});
+
 test('the standalone compiler seals a candidate for the runtime installed on the target',async()=>{
   const previous=process.env.MG_ASSEMBLY_IMAGE;
   process.env.MG_ASSEMBLY_IMAGE='sha256:'+'a'.repeat(64);
@@ -117,10 +197,46 @@ test('workspace merges UTF-8 text with the project file policy and rejects colli
   const {files,skipped}=mergeWorkspace([],[
     {path:'business/notes.md',content:'核对'}, {path:'.env',content:'local'},
     {path:'credentials.md',content:'password = secret-fixture-string'}, {path:'dependencies.zip',content:'binary'}]);
-  assert.deepEqual(files.map(x=>[x.path,x.bytes]),[['business/notes.md',6]]);
-  assert.equal(skipped.length,3);
-  assert.equal(mergeWorkspace(files,[{path:'business/notes.md',content:'升级'}]).files[0].content,'升级');
+  assert.deepEqual(files.map(x=>[x.path,x.bytes]),[['.env',5],['business/notes.md',6],['credentials.md',32]]);
+  assert.equal(skipped.length,1);
+  assert.equal(mergeWorkspace(files,[{path:'business/notes.md',content:'升级'}]).files[1].content,'升级');
   assert.throws(()=>mergeWorkspace(files,[{path:'Business/other.md',content:'a'}]),/重名/);
   assert.throws(()=>mergeWorkspace(files,[{path:'../other.md',content:'a'}]),/路径/);
   assert.throws(()=>mergeWorkspace([],Array.from({length:33},(_,i)=>({path:i+'.md',content:'a'}))),/32/);
+});
+
+test('uploaded Skill and its references guide the draft and generated handoff without granting tools',async()=>{
+  const {workspacePrompt}=require('../packages/assembled-agent/src/draft-workspace-context.ts');
+  const {workspace}=await authoringWorkspace('reporter',[
+    {path:'reports/SKILL.md',content:'按地区汇总，参照 references/format.md'},
+    {path:'reports/references/format.md',content:'按金额降序列出地区'},
+  ]);
+  for(const role of ['assistant','author']){
+    const prompt=workspacePrompt(workspace,role);
+    assert.match(prompt,/按地区汇总/);
+    assert.match(prompt,/按金额降序列出地区/);
+    assert.match(prompt,/SKILL\.md/);
+    assert.match(prompt,/独立执行/);
+    assert.match(prompt,/分支条件/);
+    assert.match(prompt,/装配路径/);
+    assert.match(prompt,/删除.*资料/);
+    assert.doesNotMatch(prompt,/按所列稳定相对路径引用来源|按文件名说明处理顺序/);
+    if(role==='assistant') assert.match(prompt,/仅在 reply.*config\.workflow/);
+    else assert.match(prompt,/nativeInstructions.*旧草稿/);
+    assert.match(prompt,/不自动授权/);
+  }
+  assert.doesNotMatch(workspacePrompt(workspace,'review'),/仅在 reply|删除.*资料/);
+  const general=await authoringWorkspace('maintenance',[
+    {path:'procedures/guide.txt',content:'先核对设备序号。'},
+    {path:'procedures/rules.csv',content:'逾期,转人工复查'},
+    {path:'procedures/tools/check.py',content:'print("ok")'},
+  ]);
+  for (const role of ['assistant','author']) {
+    const prompt=workspacePrompt(general.workspace,role);
+    assert.match(prompt,/先核对设备序号/);
+    assert.match(prompt,/逾期,转人工复查/);
+    assert.match(prompt,/独立执行/);
+    assert.match(prompt,/实际随包/);
+    assert.match(prompt,/"packagePath":"scripts\/check.py"/);
+  }
 });

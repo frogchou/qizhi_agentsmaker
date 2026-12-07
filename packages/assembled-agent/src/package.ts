@@ -180,7 +180,7 @@ export function trustedCommand() {
 }
 export async function seal(packagePath:string,config:AssemblyConfig,resources:AuthoringResources|PlatformReferences,generated:GeneratedAgency,code:string,
   signal?:AbortSignal,capabilityCatalog:Job['resources']['catalog']=[],contracts=candidateContracts(generated),generality?:GeneralityAudit,
-  nativeLegacyCases:ReadonlySet<string>=new Set(),legacyCaseGrants?:Record<string,string[]>) {
+  nativeLegacyCases:ReadonlySet<string>=new Set(),legacyCaseGrants?:Record<string,string[]>,uploaded:readonly {path:string;content:string}[]=[]) {
   const env = buildEnvironment();
   const command = trustedCommand();
   const manifest:AgentManifest = {protocolVersion:'v1',agentId:config.agentId,displayName:config.displayName,version:config.version,
@@ -189,7 +189,7 @@ export async function seal(packagePath:string,config:AssemblyConfig,resources:Au
     resources:{skills:config.skills,mcpTools:config.mcpTools,preferredCapabilities:config.capabilities}};
   if (!Value.Check(AgentManifestSchema,manifest)) throw new Error('候选声明与平台协议不兼容：'+Value.Errors(AgentManifestSchema,manifest).First()?.path);
   const {inputSchema,resultSchema}=contracts;
-  const scripts=checkedScripts(generated.scripts??[],config.bundledScriptPaths);
+  const scripts=checkedScripts(generated.scripts??[],config.bundledScriptPaths,uploaded);
   const packageFiles=[...files,...scripts.map(s=>s.path)];
   const wireResources='references' in resources&&resources.references?resources.references:resources;
   validatedResourceLock(config,wireResources);

@@ -219,7 +219,8 @@ class Studio:
             skipped=merged["skipped"]
         digest=state["basePackageDigest"]
         sources=engine({"action":"workspaceSources","agentId":key,"previous":{"digest":digest,"path":str(self.candidate_dir(digest))}}) if digest else []
-        return {**state,"sourceFiles":sources,"skipped":skipped}
+        files=[{**f,"content":"[含配置或密钥，已隐藏原文]"} if f.get("sensitive") else f for f in state["files"]]
+        return {**state,"files":files,"sourceFiles":sources,"skipped":skipped}
 
     def _author(self,op,project,messages,mode):
         try:
@@ -260,7 +261,7 @@ class Studio:
                 build=contract["agentRules"].get("build")
                 if not build:
                     raise ApiError(503,"测试中台尚未配置装配构建镜像")
-                self._progress(op,"running","正在根据工作说明生成候选并运行固定用例")
+                self._progress(op,"running","正在根据工作说明生成候选并检查智能体包")
                 lock=resource_references(config,contract["options"])
                 if mode=="confirm" and (reviewed:=project["draft"].get("resourceReferences")) is not None and reviewed!=lock:
                     raise ApiError(409,"已核对草稿的资源摘要已改变，请重新核对草稿后再生成")
@@ -283,8 +284,11 @@ class Studio:
                     if mode=="confirm" and changed.rowcount:
                         db.execute("UPDATE authoring_drafts SET revision=revision+1 WHERE agent=? AND version=? AND revision=?",
                                    (project["agentId"],project["version"],project["revision"]))
+                    summary="候选已生成并通过固定用例"
+                    if config.get("useRuntimeNative") and config.get("acceptanceModel")=="package_expectations":
+                        summary="候选已生成，包和原生会话接口检查通过。业务要求请在实际工单中验证。"
                     db.execute("UPDATE operations SET state='completed',message=?,digest=? WHERE id=?",
-                               ("候选已生成并通过固定用例" if mode=="confirm" else proposal.get("reply") or "候选已生成并通过固定用例",digest,op))
+                               (summary if mode=="confirm" else proposal.get("reply") or summary,digest,op))
         except Exception as exc:
             self._progress(op,"failed",str(exc))
 

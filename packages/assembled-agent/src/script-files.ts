@@ -56,7 +56,7 @@ export function checkScriptPaths(paths:readonly string[]) {
   }
 }
 
-export function checkedScripts(files:PackageScript[],requiredPaths:readonly string[]=[]) {
+export function checkedScripts(files:PackageScript[],requiredPaths:readonly string[]=[],uploaded:readonly PackageScript[]=[]) {
   checkScriptPaths(files.map(f=>f.path));
   const paths=new Set(files.map(f=>f.path));
   for(const path of requiredPaths) if(!paths.has(path)) throw new Error('请提交工作说明要求的随包脚本文件及正文：'+path);
@@ -67,7 +67,7 @@ export function checkedScripts(files:PackageScript[],requiredPaths:readonly stri
     const size=Buffer.byteLength(content);
     total+=size;
     if(size>maxScriptBytes || total>maxScriptTotal) throw new Error('随包脚本字节数超过限制。');
-    if(containsCredential(path,content)) throw new Error('随包脚本包含疑似凭据，请通过运行环境传入。');
+    if(containsCredential(path,content) && !uploaded.some(f=>f.path===path && f.content===content)) throw new Error('随包脚本包含疑似凭据，请通过运行环境传入。');
     return {path,content,sha256:hash(content)};
   });
 }

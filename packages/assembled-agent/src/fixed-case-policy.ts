@@ -4,6 +4,16 @@ export type FixedCaseSelection={candidateId:string;packageDigest:string;keepName
 export type PromotedFixedCase={name:string;expectation:string;runId:string};
 export type FixedCaseBase={candidateId?:string;version?:string};
 
+/** The package can forward a session reply before a work order or its directories exist. */
+export function nativeHandoffCase():Example {
+  const text='原生会话回执正文';
+  return {
+    name:'原生会话正文转交',required:true,inputJson:JSON.stringify({brief:'转交本次会话回复'}),
+    files:[],replies:[{kind:'native',valueJson:JSON.stringify({text,files:[]})}],
+    expect:[{path:'/delivery/items/0/body',operator:'contains',valueJson:JSON.stringify(text)}],
+  };
+}
+
 /** Descriptions, schema examples and enum values may contain the contents of a selected trial. */
 export function fixtureFields(fields:GeneratedAgency['inputFields']) {
   return fields.map(field=>{

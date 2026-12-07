@@ -1,7 +1,7 @@
 import { Type } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 import { workOrderCapabilities, type PlatformInputSource } from '../../agent-protocol/src/work-order-capabilities.js';
-import { checkRuntimeRequirements, quotedRuntimeLimitation, runtimeInputQuestionIssue, RuntimeContractError } from './runtime-requirements.js';
+import { checkAgentRequirements, quotedRuntimeLimitation, runtimeInputQuestionIssue, RuntimeContractError } from './runtime-requirements.js';
 import { object } from './types.js';
 
 const sources=workOrderCapabilities.inputs;
@@ -46,7 +46,7 @@ export class ResourceBindingError extends RuntimeContractError {
 }
 
 /** An author-side declaration, never a resource grant or a field in the sealed package. */
-export function checkAssemblyInputBindings(raw:unknown,scope:BindingScope,nativeAvailable?:boolean,candidate?:BindingScope,catalog?:unknown) {
+export function checkAssemblyInputBindings(raw:unknown,scope:BindingScope,nativeAvailable?:boolean,candidate?:BindingScope,catalog?:unknown,packagePaths:readonly string[]=[]) {
   // New provider schemas require the array. Persisted earlier author responses have no declaration.
   if(raw===undefined)return;
   if(!Value.Check(AssemblyInputBindings,raw))
@@ -57,6 +57,10 @@ export function checkAssemblyInputBindings(raw:unknown,scope:BindingScope,native
     const source=sources[item.source];
     if(item.owner!==source.owner)
       throw new RuntimeContractError('必需输入的提供方与所选来源不符。'+source.description);
+    // An uploaded file is already present. Its path is not a resource grant.
+    const localPath=item.resource?.replace(/^(?:\/work\/)?inputs\/package\//,'');
+    const packaged=item.source==='package_script' && packagePaths.some(path=>
+      /\.(?:py|sh|[cm]?js)$/i.test(path) && (!localPath || localPath===path || 'scripts/'+localPath===path));
     if(item.source==='authorized_resource'){
       const ref=item.resource?.trim();
       if(!ref||!grants.has(ref)){
@@ -71,16 +75,16 @@ export function checkAssemblyInputBindings(raw:unknown,scope:BindingScope,native
             '。按实际选择重新填写字段。正式端可用的已选引用可编写离线用例，测试端缺失仅影响真实试跑。',summary);
         }
       }
-    }else if(item.resource!==null){
+    }else if(item.resource!==null && !packaged){
       throw new RuntimeContractError('只有已授权的外部资源使用资源标识。中台内置来源由能力表确定。');
     }
     if(item.source==='package_script'&&(scope.useRuntimeNative===false||nativeAvailable===false))
       throw new RuntimeContractError('运行随包脚本需要已启用且可用的原生会话。当前工作模式或节点尚未提供该能力。');
-    if(item.source==='package_script'&&candidate&&!(Array.isArray(candidate.workOrderScriptPaths)&&candidate.workOrderScriptPaths.length))
+    if(item.source==='package_script'&&candidate&&!packaged&&!(Array.isArray(candidate.workOrderScriptPaths)&&candidate.workOrderScriptPaths.length))
       throw new RuntimeContractError('流程依赖随包脚本结果，却没有为本包声明需执行的脚本路径。请核对实际脚本。');
     // A label such as "protected stdin" cannot become a platform feature by declaring
     // its source to be "work_order_context", or a user field by declaring "user_input".
-    if(item.source!=='authorized_resource')checkRuntimeRequirements('通过'+item.input+'取得本项必需输入');
+    if(item.source!=='authorized_resource')checkAgentRequirements(scope.useRuntimeNative===true,'通过'+item.input+'取得本项必需输入');
     if(item.owner==='user'){
       const issue=runtimeInputQuestionIssue('请提供'+item.input);
       if(issue)throw new RuntimeContractError(issue);

@@ -10,12 +10,12 @@
 |---|---|
 | GET /health | 认证并核对 service、apiVersion。 |
 | GET /contract | 返回试跑使用的装配规则、事务声明和公开资源目录，其中每项资源都包含试跑和送审的可用状态。 |
-| GET /agents、GET /agents/{id} | 列表返回 items，包含 agentId、displayName、description、当前开发 version、revision、config、latestOperationId、latestOperation、versions。列表展示整个项目最近一次操作。详情展示当前版本的最近一次操作、messages 和 draft，该版本没有操作时 latestOperationId 和 latestOperation 均为 null。历史候选由 packageDigest 标识。旧操作可通过它生成的候选确定版本，版本无法确定的旧操作仅参与列表摘要。 |
+| GET /agents、GET /agents/{id} | 列表返回 items，包含 agentId、displayName、description、当前开发 version、revision、config、latestOperationId、latestOperation、versions。列表展示整个项目最近一次操作。详情展示当前版本的最近一次操作、messages、draft 和本项目的参考资料相对路径 materialPaths，该版本没有操作时 latestOperationId 和 latestOperation 均为 null。历史候选由 packageDigest 标识。旧操作可通过它生成的候选确定版本，版本无法确定的旧操作仅参与列表摘要。 |
 | POST /agents | 至少提供 displayName。客户端可指定稳定的 agentId 和 version；缺省时服务分配机器标识并使用 1.0.0。description 可以暂时为空，在对话中逐步形成。 |
 | PATCH /agents/{id} | 修改 displayName、description、version、skills、mcpTools、datasetIds、capabilities 或 useRuntimeNative。资源数组固定该类选择，空数组固定为不用，null 交还助手建议，省略字段沿用已有决定。携带 revision 可检测并发覆盖。 |
 | DELETE /agents/{id} | 归档本地编辑项目。正式中台状态及封存历史保留。 |
 | GET /agents/{id}/workspace | 返回 agentId、revision、basePackageDigest、files、sourceFiles 和 skipped。可用查询参数 basePackageDigest 查看本工程较早的封包。 |
-| POST /agents/{id}/workspace | 传 revision 和 files，每项为 {path,content}。路径相对于导入资料根目录，同名文件替换，未提交的文件保留。成功返回更新后的工作区。旧修订返回 409。 |
+| POST /agents/{id}/workspace | 传 revision 和 files，每项为 {path,content}。路径相对于导入资料根目录，同名文件替换，未提交的文件保留。成功返回更新后的工作区。上传会递增项目修订号，当前可生成的草稿保留就绪状态。旧修订返回 409。 |
 | POST /agents/{id}/messages | 传 message、requestId，可选 revision、basePackageDigest。异步返回 operationId、state。刷新详情即可恢复用户消息和完成后的助手答复。 |
 | POST /agents/{id}/generate | 对话客户端传 revision 和 requestId，确认当前可生成草稿。旧客户端继续传 instruction 以及可选 basePackageDigest，按原有单次工作说明流程生成。两者都返回 operationId、state。 |
 | GET /operations/{operationId} | 返回 operationId、kind（message 或 generate）、state、message 和 packageDigest。状态为 queued、running、completed 或 failed；工作阶段、答复或失败原因记录在 message。成功生成候选时返回摘要。 |
@@ -26,10 +26,12 @@
 | POST /trials/{trialId}/interactions/{interactionId}/respond | 传 response 及 requestId（或 Idempotency-Key 头），可携带 message、inputIds。 |
 | GET /trials/{trialId}/artifacts/{artifactId}、POST /trials/{trialId}/stop | 下载交付或停止工单。 |
 | POST /trials/{trialId}/accept | 提交 feedback、可选 reviewId，服务保存认可后的签名回执。 |
-| POST /agents/{id}/releases | 人工提审传 `{submissionMode:"manual_review",packageDigest,trialId?}`。以所选封存版本为准，未指定试跑时取该版本最近一次记录。未试跑、试跑未通过或测试中台暂不可用均可提交。旧客户端仍可只传 trialId，使用该试跑的签名认可回执。响应含工厂 status。 |
+| POST /agents/{id}/releases | 人工提审传 `{submissionMode:"manual_review",packageDigest,trialId?}`。以所选封存版本为准，未指定试跑时取该版本最近一次记录。未试跑、试跑未通过或测试中台暂不可用均可提交。旧客户端仍可只传 trialId，使用该试跑的签名认可回执。响应含工厂 status。同一智能体 ID 和版本已登记相同摘要时，工厂返回已有状态及 `reused=true`，保留原提审材料。版本已退役、已登记不同摘要或低于历史版本时返回 409，提示升级版本、重新生成后再提审。 |
 | GET /agents/{id}/releases/{version} | 刷新正式中台登记状态，更新本地显示。 |
 
 ### 多轮对话和确认生成
+
+原生 Codex 候选在生成时检查封包、资源绑定、输入输出接口和原生会话回执转交。用户指定的回归用例仍按约定运行。业务验收要求保存在候选配置中，由试跑或实际工单结合当次需求、授权目录、事务记忆和真实产物验证。生成成功只表示装配检查通过。
 
 装配助手自行匹配目录中的企业工具。草稿的 `clarification` 用于需要用户决定的目标、资料范围或交付要求。未能校正的工具引用或未经证实的能力异议以 `partial` 保存已明确的职责，`question` 为空，保留具体校验原因。只有 `ready` 的草稿可确认生成。
 
@@ -44,13 +46,15 @@
 
 `files` 提供显式上传的 UTF-8 文本，`sourceFiles` 提供所选封包经摘要核验的公开业务源码、接口、测试、脚本和原生交接说明。两者的条目都含 `path`、`content`、`bytes` 和 `sha256`。导入时提交 `{"revision":1,"files":[{"path":"采购/字段.md","content":"金额以分计。"}]}`。助手在 `inputs/采购/字段.md` 看到该文件，从 `agent/src/business.ts` 读取所选源码。候选文件只读。
 
-每个工程最多导入 32 个文件，单份最多 64 KiB，合计最多 192 KiB。二进制、凭据或依赖目录等跳过项由 `skipped` 给出路径和原因。HTTP 接口接收路径和正文；电脑或服务器上其他文件不会随之导入。重复提交相同正文保留当前修订号。生成入队时，平台在同一事务保存所选包摘要和资料正文，之后编辑工作区只影响后续作业。助手和生成器按已有装配规则展示其允许读取的文件内容及长度限制。
+每个工程最多导入 32 个文件，单份最多 64 KiB，合计最多 192 KiB。二进制、系统私钥或依赖目录等跳过项由 `skipped` 给出路径和原因。HTTP 接口接收路径和正文；电脑或服务器上其他文件不会随之导入。重复提交相同正文保留当前修订号。生成入队时，平台在同一事务保存所选包摘要和资料正文，之后编辑工作区只影响后续作业。装配助手和生成器会参考上传的 SKILL.md 及关联说明，将适用方法写进草稿和智能体。上传资料不自动安装 Skill 或授权工具。
+
+桌面在内存中解开 ZIP（最大 16 MiB、512 项，读取内容最多 4 MiB），将文本文件按相对路径提交。选择资料后发送消息会先上传，再以返回的 revision 发消息。工作区对识别出的配置和凭据返回 sensitive=true 和隐藏提示，bytes 和 sha256 仍对应原文件。装配模型读取脱敏材料。原生智能体会将程序和配置平铺到 scripts/，配置原文保存在项目和包中，授权下载者可读取，请只上传本项目必要凭据。
 
 ## 两个中台之间的包流转
 
 ### Skill、MCP 和知识库
 
-桌面在「资源与权限」按两端目录展示公开名称、版本、用途和可用状态。用户勾选并保存后，新生成的原生版本将手动选择且与封存引用摘要匹配的 Skill、MCP 名称、版本和用途写入 `build.json.nativeInstructions`。需要工具时优先采用与工单匹配的勾选项，简单任务仍可直接作答。助手建议的其他资源保留原有授权语义。MCP 外部写入沿用工单确认与回执规则。升级版本时重新按当前勾选生成说明，已封存版本可按原摘要复现。Skill 正文、MCP 实现与连接凭据仍由目标中台管理。
+桌面在「中台能力」按两端目录展示公开名称、版本、用途和可用状态。用户勾选并保存后，新生成的原生版本将手动选择且与封存引用摘要匹配的 Skill、MCP 名称、版本和用途写入 `build.json.nativeInstructions`。需要工具时优先采用与工单匹配的勾选项，简单任务仍可直接作答。助手建议的其他资源保留原有授权语义。MCP 外部写入沿用工单确认与回执规则。升级版本时重新按当前勾选生成说明，已封存版本可按原摘要复现。Skill 正文、MCP 实现与连接凭据仍由目标中台管理。
 
 装配服务分别从测试和正式中台读取 `GET /v1/assembly-platform/resources/skills`、`mcp-tools` 和 `knowledge-bases`。桌面从统一合同的 `options.skills`、`options.mcpTools`、`options.datasets` 读取完整目录。Skill 和 MCP 的 `id` 是带版本的 token，知识库使用自身标识。每项有公开名称、说明和 `availability:{test,production,conflict?}`。两端可用性均可为 true、false 或 null，分别表示可用、已核实不可用和未知。同一版本在两端摘要不同时，目录优先展示正式端，标记 conflict 并将 test 设为 false。仅正式可用的资源可以生成候选，测试运行仍须测试中台拥有同一资源。
 

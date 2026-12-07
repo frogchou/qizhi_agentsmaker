@@ -252,6 +252,7 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(self.calls[-1]["config"],ready["draft"]["config"])
         self.assertEqual(self.calls[-1]["instruction"],"use email")
         self.assertEqual(self.http_call("POST",self.url+"/generate",data)[1],{**received,"state":"completed"})
+        self.assertIn("实际工单",self.detail()["latestOperation"]["message"])
         self.assertEqual(len(self.detail()["versions"]),1)
 
     def test_unverified_objection_preserves_brief_without_inventing_a_requirement(self):
@@ -321,3 +322,34 @@ class ConversationTests(unittest.TestCase):
         self.assertIsNone(reopened.update("reporter",{"version":"2.0.0"})["latestOperation"])
         latest=reopened.list()[0]["latestOperation"]
         self.assertEqual((latest["operationId"],latest["version"]),("old-failed",None))
+
+    def test_config_is_hidden_in_workspace_and_preserved_for_the_turn(self):
+        raw={"path":"config.json","content":'{"token":"fixture-773"}'}
+        stored={**raw,"sensitive":True}
+        with patch("studio.engine",return_value={"files":[stored],"skipped":[]}):
+            status,receipt=self.http_call("POST",self.url+"/workspace",{"revision":self.detail()["revision"],"files":[raw]})
+        self.assertEqual(status,200)
+        self.assertNotIn("fixture-773",str(receipt))
+        self.assertNotIn("fixture-773",str(self.http_call("GET",self.url+"/workspace")))
+        self.message("参考配置","with-config")
+        self.studio.jobs.run()
+        self.assertEqual(self.calls[-1]["materials"],[stored])
+
+    def test_skill_upload_keeps_ready_draft_and_freezes_generation_materials(self):
+        self.message("整理月报","report")
+        self.studio.jobs.run()
+        ready=self.detail()
+        skill={"path":"reports/SKILL.md","content":"先按区域分组，再计算销售额。"}
+        with patch("studio.engine",return_value={"files":[skill],"skipped":[]}):
+            status,receipt=self.http_call("POST",self.url+"/workspace",{"revision":ready["revision"],"files":[skill]})
+        self.assertEqual(status,200)
+        current=self.detail()
+        self.assertTrue(current["draft"]["canGenerate"])
+        self.assertEqual(current["materialPaths"],[skill["path"]])
+        self.assertEqual(current["revision"],receipt["revision"])
+        self.assertEqual(self.http_call("POST",self.url+"/generate",{"revision":ready["revision"],"requestId":"old"})[0],409)
+        _,op=self.http_call("POST",self.url+"/generate",{"revision":current["revision"],"requestId":"with-skill"})
+        self.store.save_workspace("reporter",current["revision"],[{**skill,"content":"后续修改"}])
+        self.studio.jobs.run()
+        self.assertEqual(self.calls[-1]["materials"],[skill])
+        self.assertEqual(self.store.operation(op["operationId"])["state"],"completed")

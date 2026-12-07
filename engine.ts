@@ -5,7 +5,7 @@ import { proposeConfig, generateCandidate } from './packages/assembled-agent/src
 import { editableNativeInstructions, readSnapshot } from './packages/assembled-agent/src/package.js';
 import { runAssertions } from './packages/assembled-agent/src/examples.js';
 import type { PreviousCandidate } from './packages/assembled-agent/src/types.js';
-import { authoringWorkspace, mergeWorkspace } from './workspace.js';
+import { authoringWorkspace, mergeWorkspace, publicMaterial } from './workspace.js';
 
 function dialogueCatalog(options:Record<string,any>,config:Record<string,any>,messages:{content:string}[]){
   const result={...options};
@@ -73,7 +73,7 @@ async function main(){
     const path=entries[input.index];
     if(!path) return {missing:true};
     const file=metadata(path,input.index);
-    const content=file.text?snapshot.get(path)!.toString('utf8'):null;
+    const content=file.text?publicMaterial({path,content:snapshot.get(path)!.toString('utf8')}).content:null;
     const characters=content===null?[]:Array.from(content);
     const pageSize=32768;
     const pages=Math.max(1,Math.ceil(characters.length/pageSize));
@@ -91,7 +91,7 @@ async function main(){
   }
   if(input.action==='mergeWorkspace') return mergeWorkspace(input.current,input.files);
   const key=input.agentId??input.project?.agentId??input.config?.agentId;
-  const {workspace,snapshot,sourceFiles}=await authoringWorkspace(key,input.materials??[],input.previous);
+  const {workspace,snapshot,sourceFiles,assets}=await authoringWorkspace(key,input.materials??[],input.previous);
   if(input.action==='workspaceSources') return sourceFiles;
   if(input.action==='propose') {
     const project=input.project;
@@ -113,15 +113,15 @@ async function main(){
     const prior=JSON.parse(get('assembly.json')), build=JSON.parse(get('build.json'));
     previous={version:prior.version,packageDigest:input.previous.digest,source:get('src/business.ts'),cases:get('tests/cases.json'),
       nativeInstructions:editableNativeInstructions(build),inputSchema:get('schemas/input.schema.json'),resultSchema:get('schemas/result.schema.json'),
-      scripts:[...snapshot].filter(([path])=>path.startsWith('scripts/')).map(([path,bytes])=>({path,content:bytes.toString('utf8')})),
+      scripts:[...snapshot].filter(([path])=>path.startsWith('scripts/')).map(([path,bytes])=>publicMaterial({path,content:bytes.toString('utf8')})),
       feedback:input.instruction,assertions:[],findings:[]};
   }
-  const sealed=await generateCandidate({workspacePath,workspace,config:input.config,packagePath:input.path,resources:input.resources,previous,
+  const sealed=await generateCandidate({workspacePath,workspace,uploadedAssets:assets,config:input.config,packagePath:input.path,resources:input.resources,previous,
     requestedChange:input.instruction,capabilityCatalog:input.options.capabilities,resourceOptions:input.options,manualResources:input.resourceOverrides,nativeAvailable:input.options.runtimeNative?.available,onProgress});
-  onProgress?.('正在复跑封存版本的固定用例');
+  onProgress?.('正在检查封存包和交付接口');
   const report=await runAssertions({packagePath:input.path,expectedDigest:sealed.packageDigest,workspacePath:join(workspacePath,'checks'),resourceOptions:input.options});
   const failed=report.filter(row=>row.required&&!row.passed);
-  if(failed.length) throw new Error('固定用例未通过：'+failed.map(row=>row.name).join('、'));
+  if(failed.length) throw new Error('固定用例未通过：'+failed.map(row=>row.name+'（'+row.message+'）').join('、'));
   return {...sealed,report};
 }
 main().then(result=>process.stdout.write(JSON.stringify(result))).catch(e=>{process.stderr.write(String(e.message));process.exitCode=1;});

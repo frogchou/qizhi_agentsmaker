@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { CodexCliRunner, type CodexRunner } from '../../codex-runtime/src/index.js';
 import { nativeImageCapabilityDescription } from '../../codex-runtime/src/image-limits.js';
-import { checkMandatoryRuntimeRequest, checkRuntimeRequirements, runtimeInputQuestionIssue, RuntimeContractError } from './runtime-requirements.js';
+import { checkMandatoryRuntimeRequest, checkAgentRequirements, runtimeInputQuestionIssue, RuntimeContractError } from './runtime-requirements.js';
 import { AssemblyInputBindings, checkAssemblyInputBindings, checkedAssistantAnswer, ResourceBindingError, unboundResource, UnverifiedPlatformObjection } from './assembly-input-bindings.js';
 import { addressesPending, asksOnly, assemblyEdit, confirmedBasics, obsoleteWorkFileBlocker, partialProposal, pendingFromReason, requestLimitation, type PartialProposal, type PendingRequirement } from './partial-proposal.js';
 import { workOrderContractForAssembly } from '../../agent-protocol/src/work-order-capabilities.js';
@@ -23,7 +23,7 @@ import { publicCapabilityCatalog } from './capability-contracts.js';
 import { candidateContracts, preserveCheckedRanges } from './business-contracts.js';
 import { artifactInstructions, compatibilityFields, diagnoseHistory, planCaseMigrations, publicReviewDecision, reviewGenerality, testEvidence, type GeneralityAudit } from './generality.js';
 import { retainedChecks } from './regression-migration.js';
-import { fixtureFields, inheritedFixedCases, versionFixedCases, type FixedCaseBase, type PromotedFixedCase } from './fixed-case-policy.js';
+import { fixtureFields, inheritedFixedCases, nativeHandoffCase, versionFixedCases, type FixedCaseBase, type PromotedFixedCase } from './fixed-case-policy.js';
 import { exhausted, generationLimit, readAttempt, saveAttempt, stopped, type GenerationAttempt } from './generation-attempts.js';
 import { failedTests, offlineCheck, repairFromOfflineCheck } from './generation-feedback.js';
 import { applyNativeEdits, applyWorkspacePatch, editableSource, NativeInstructionEdits, selectedNativeHandoff, selectedWorkspaceSource, SourcePatch, workspacePrompt, type AssemblyWorkspaceContext, type WorkspaceSourceAudit } from './draft-workspace-context.js';
@@ -200,7 +200,8 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
   const brief=boundedJson({description:input.description,config:visibleConfig,messages,options:input.options,pendingRequirement:pending,resourceOverrides:input.resourceOverrides},512*1024,'工作说明及可选资源');
   const prompt=['你是栖知装配平台的智能体装配助手。根据用户的委托写清智能体的职责、可用资源和要交付的结果。保留用户指定的做法，其余实现步骤留给智能体。启用 Codex 原生会话时，由 Codex 根据工单和节点实际提供的工具自主完成任务。中台公布的命名、存储和交付约定应与用户的业务要求分开说明。',
     workOrderContractForAssembly(mode,typeof probe==='boolean'?probe:undefined),
-    '用户通常用“事务记忆目录”表达跨工单保留和复用文件。除非明确坚持中台维护的物理归档目录，将文件读写安排到获授权的事务工作文件，保留原本用途和内容；说明实际位置由中台下发，不要求用户自行提供。不能声称脚本能直接写中台记忆归档。',
+    mode?'原生会话的任务、附件、可读写目录和事务记忆路径由中台在执行时按工单下发。按需在实际授权位置读写，装配时只描述职责和交付目标，不索取这些值或编造具体路径。区分工作区相对路径和平台导出名，不把示例文件名写成固定验收要求。':
+      '用户通常用“事务记忆目录”表达跨工单保留和复用文件。除非明确坚持中台维护的物理归档目录，将文件读写安排到获授权的事务工作文件，保留原本用途和内容；说明实际位置由中台下发，不要求用户自行提供。不能声称脚本能直接写中台记忆归档。',
     'inputBindings 记录已明确的必要业务输入及实际来源。运行时才决定的工具和中间步骤不构成必需输入。没有此类输入时填 []。owner、source 按内置来源及其归属填写。每个 authorized_resource 填一个本轮已选目录项的准确 id 或 token。可引用已选的仅正式端可用资源并注明测试条件。其他来源的 resource 为 null。',
     '只有用户明确指定的硬性前提与真实能力冲突时，才以中台能力为由停止装配。咨询用 answer；创建或修改请求用 partial 保留能够确定的名称和职责。二者均令 config、question 为 null。platformBlockerQuote 逐字引用本轮用户指定该前提的原文，reply 用用户能理解的语言指出哪项要求无法满足。若用户指定确切资源，在 inputBindings 中写其标识。其他情况 platformBlockerQuote=null。缺少业务专用接口本身不能证明业务做不到。遵守现有能力和授权边界。',
     'partialBasics 只用于 partial。editQuote、displayName、description 分别逐字摘取本轮明确要求装配或修改的短语、用户给定的名称和简短职责。没有明确内容的字段填 null。不可摘取示例、密码、敏感值、执行命令或推测内容。保留尚待处理的用户要求，等待用户决定；不要直接删除该要求、代选其他做法或生成缩减版配置。其余响应 partialBasics=null。',
@@ -213,7 +214,7 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
     'criteria 用几句简短的话概括用户明确希望这个包做到什么。只保留当前委托承诺的结果；用途已说明期望时也可以填空数组。不引入额外行业规则、评分表、测试阶段或证明材料，不替运行时设计自检。',
     '信息足够时 kind=draft，question=null，config 填完整。displayName 是中文显示名。capability 是规划器使用的英文小写点分机器标识，如报价核对用 enterprise.quote.reconcile、库存比对用 enterprise.inventory.compare。该字段不得使用中文、空格或自然语言。每段以英文小写字母开头，可含数字或下划线，至少两段，不能以 platform. 开头。根据本次实际工作取名。',
     'agentId 用英文小写字母开头，以小写字母、数字和单个连字符组成，如 inventory-check。不要使用平台保留的 mg- 前缀。version 为不带前导零的三段数字，如 1.0.0。capabilities 是可选子能力，不得包含自身 capability。',
-    'workflow 写明业务输入、交付和用户明确指定的做法。其余实现步骤由运行时根据实际工单选择。需要企业资源时根据目录用途、参数和环境自行匹配，将精确 id 填入 config（版本化资源为 id@version）。resourceOverrides 是用户固定的范围，包括空数组。其他类别由助手提出并随草稿确认。availability 代表两端实际可用性，仅正式端可用的资源可以设计并注明测试端缺项。工单由目标中台解析引用。',
+    'workflow 面向执行者，写明业务输入、处理方法和交付。用户委托参考资料时，把适用规则转化为具体动作和判断依据。未限定的实现细节由运行时根据工单选择。需要企业资源时根据目录用途、参数和环境自行匹配，将精确 id 填入 config（版本化资源为 id@version）。resourceOverrides 是用户固定的范围，包括空数组。其他类别由助手提出并随草稿确认。availability 代表两端实际可用性，仅正式端可用的资源可以设计并注明测试端缺项。工单由目标中台解析引用。',
     'knowledgeUse 描述本轮草稿的资料用途。检索库内正文或证据填 retrieve，只列目录填 catalog，其他情况填 none。检索时根据资料范围绑定 datasetIds 和目录中的 knowledge.retrieve。inputSchema 和 resultSchema 是目标中台公布的契约。用户已固定资源范围时尊重其选择，具体说明受影响的业务步骤。',
     '用户明确要求在智能体包中内置脚本时，将每个要求的实际文件列入 config.bundledScriptPaths，放在 scripts/ 下。尊重指定的文件名；未命名时按用途命名。仅在工单中临时写代码的能力不要求随包交付脚本。',
     '需要在工单工作步骤中运行的随包脚本也列入 workOrderScriptPaths。仅随包交付文件时此数组为空。用户明确要求运行而当前工作模式或指定格式不支持时，请在答复中说明缺少的条件。',
@@ -246,7 +247,7 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
         const scope=response.kind==='draft'&&object(response.config)?
           {...current,...catalogSelections(response.config,input.options),...input.resourceOverrides}:current;
         checkAssemblyInputBindings(response.inputBindings,scope,typeof probe==='boolean'?probe:undefined,
-          response.kind==='draft'&&object(response.config)?response.config:undefined,bindingCatalog);
+          response.kind==='draft'&&object(response.config)?response.config:undefined,bindingCatalog,input.workspace?.files.flatMap(f=>f.packagePath?[f.packagePath]:[]));
       }
       if (response.kind==='clarification' && typeof response.question==='string' && response.question.trim() && response.question.length<=4_000){
         if(response.questionTopic==='implementation'||/(?:哪(?:个|项|种|些|一种|一个)|哪个目录里的)\s*(?:企业|技术|目录里的|目录中的|中台的)?\s*(?:工具|MCP|Skill|技术方案|实现方式)|目录里的哪项资源|(?:which|what)\s+(?:tool|mcp|skill)\b/iu.test(response.question))
@@ -299,7 +300,7 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
         const config=catalogSuggestions(checkedConfig(proposed),input.options);
         if(requiresBundledScript(userRequests) && !config.bundledScriptPaths?.length)
           throw new RuntimeContractError('用户要求在智能体包中内置脚本，请在配置中保留脚本文件及其用途。');
-        checkRuntimeRequirements(config.workflow,...config.criteria);
+        checkAgentRequirements(config.useRuntimeNative,config.workflow,...config.criteria);
         try {checkScriptInvocation(config,config.bundledScriptPaths??[],config.workflow,...config.criteria);}
         catch(error) {return {kind:'clarification',question:(error as Error).message};}
         return {kind:'draft',config,...(reply&&{reply})};
@@ -340,13 +341,13 @@ export function skillContext(skills:Job['resources']['skills']) {
     } catch {return info;}
   })}:{})}));
 }
-export async function generateCandidate(input:{config:AssemblyConfig;workspacePath:string;workspace?:AssemblyWorkspaceContext;packagePath:string;resources:AssemblyResources|PlatformReferences;resourceOptions?:PublicResourceOptions;manualResources?:Partial<Pick<Selection,'skills'|'mcpTools'>>;
+export async function generateCandidate(input:{uploadedAssets?:readonly {path:string;content:string;preserve?:boolean}[];config:AssemblyConfig;workspacePath:string;workspace?:AssemblyWorkspaceContext;packagePath:string;resources:AssemblyResources|PlatformReferences;resourceOptions?:PublicResourceOptions;manualResources?:Partial<Pick<Selection,'skills'|'mcpTools'>>;
   previous?:PreviousCandidate;requestedChange?:string;resumedAuthor?:{operationId:string;body:string;checkedCases?:Example[]};priorOfflineCheck?:string;regressionCases?:string;regressionRuntime?:RegressionRuntime;operatorRegression?:OperatorRegressionAudit;operatorSource?:OperatorSource;persistAttempts?:boolean;optimizeFromTrial?:boolean;capabilityCatalog?:unknown;
   fixedCaseBase?:FixedCaseBase;keepFixedCaseNames?:string[];promoteFixedCase?:PromotedFixedCase;nativeAvailable?:boolean;
   signal?:AbortSignal;runner?:CodexRunner;isolated?:IsolatedTurn;onProgress?:Progress}) {
   const config=checkedConfig(input.config), resources=checkedResources(config,input.resources,input.resourceOptions,input.manualResources);
   checkScriptInvocation(config,config.bundledScriptPaths??[],config.description,config.workflow,...config.criteria);
-  checkRuntimeRequirements(config.workflow,...config.criteria);
+  checkAgentRequirements(config.useRuntimeNative,config.workflow,...config.criteria);
   const saved=input.persistAttempts?await readAttempt(input.workspacePath):undefined;
   if(saved?.state==='rejected'&&saved.stop)throw stopped(saved.number,saved.stop,saved.reason??'请查看上次离线检查记录。');
   if(saved&&saved.state!=='checking'&&saved.number>=generationLimit)
@@ -360,9 +361,10 @@ export async function generateCandidate(input:{config:AssemblyConfig;workspacePa
   const expectations=packageExpectations(config);
   const allPreviousChecks=requiredBaseline(input.regressionCases);
   const previousChecks=simple?inheritedFixedCases(allPreviousChecks,expectations,input.fixedCaseBase??{},input.keepFixedCaseNames):allPreviousChecks;
-  const separateFixtures=simple&&Boolean(input.previous||input.regressionCases||input.workspace?.files.some(f=>f.path.startsWith('inputs/'))||input.promoteFixedCase);
+  const nativeProtocol=simple&&native;
+  const separateFixtures=simple&&Boolean(nativeProtocol||input.previous||input.regressionCases||input.workspace?.files.some(f=>f.path.startsWith('inputs/'))||input.promoteFixedCase);
   const previouslyConfirmed=input.regressionRuntime?.criteria??previousChecks.flatMap(test=>test.expectations??[]);
-  const newExpectations=previousChecks.length?expectations.filter(text=>!previouslyConfirmed.includes(text)):expectations;
+  const newExpectations=nativeProtocol?[]:previousChecks.length?expectations.filter(text=>!previouslyConfirmed.includes(text)):expectations;
   const excludedNames=new Set(allPreviousChecks.filter(test=>input.keepFixedCaseNames&&!input.keepFixedCaseNames.includes(test.name)).map(test=>test.name));
   const baseline=applyRegressionPriorities(locked?protectedContractCases(locked.old,previousChecks,input.operatorRegression?.cases??[]):previousChecks,
     input.regressionRuntime?.criteria,config);
@@ -412,13 +414,18 @@ export async function generateCandidate(input:{config:AssemblyConfig;workspacePa
   const prompt=simple?[
     '你是栖知中台的智能体包装配助手。生成可由中台识别和执行的智能体包。保留用户指定的能力、授权资源和步骤。运行时负责规划、执行及自主检查。只有固定的计算、转换或交付适配需要脚本。',
     '平台 SDK 见下方。source 实现 export function run(job: Job): Action，可 import type 自 "../sdk"。业务脚本每轮返回一个 Action，仅使用 SDK；文件、网络和外部工具由运行时或获准资源提供。包中不保存项目记忆。',
-    native?'nativeInstructions 直接写给 Codex，像用户委托它工作一样，简述职责、步骤、可用资料和预期结果。它能按需使用运行时工具。业务脚本首次执行时 job.reply 已是 native 回执，job.native 包含正文、文件和宿主识别的交付物。使用容器签发的 ref 导出文件。':
+    native?'nativeInstructions 直接写给 Codex，像用户委托它工作一样，写清职责、可独立执行的步骤、实际可用的输入和预期结果。装配时提炼的方法直接写入步骤，只引用执行时确实可用的资源。它能按需使用运行时工具。业务脚本首次执行时 job.reply 已是 native 回执，job.native 包含正文、文件和宿主识别的交付物。使用容器签发的 ref 导出文件。':
       '工作脚本可通过 SDK 委托模型、获准能力或工具。初始 job.reply 是 null。读取真实回复后交付。',
       'job.workOrderContext 描述本单归属、可读输入和交付方式。工作流需要记录或续读本单进展且 workNotes=true 时，可返回 append_work_note 或 list_work_notes，下一轮从同名回执读取结果。',
       '在 kind=transaction 的工单中，需要以前的资料时可用 list_transaction_files、read_transaction_file，单个文件在下一步的 job.reply.file 中。list_transaction_memory 可分页查阅已发布的事件和归档笔记。',
-    'finish.delivery 用 {version:1,items:[...]}，按本包用途提交 text 的 body、file 的 path（outputs/ 下实际导出文件）或 operation 的 summary。面向用户的文字、代码、图片、文档、操作均可交付。保留业务 output 供下游调用。多文件项目保留目录结构。',
-    '只按用户当前的期望设计少量代表性固定用例，一项简单委托可用一例。只检查实际承诺且可观察的结果。不要添加额外范围、主观评分、固定措辞、报告或证明文件。开放任务用固定的运行时回复检验交付过程，样例只供测试。',
-    '每个 case 的 expectations 填本例实际检查的用户期望原文（从下方用户期望列表选择）；required 只用于承诺的基本功能。inputJson 填含 brief 的 JSON 对象字符串。expect 用 JSON Pointer 和 equals、contains 或 artifact 检查最终 Action 的实际值。valueJson 是 JSON 编码后的字符串。固定回复放 replies；如果使用原生会话，第一项为 {kind:"native",valueJson:JSON.stringify({text:"本例回复",files:[]})}，文件可提供 {name,mediaType,content}。',
+    'finish.delivery 用 {version:1,items:[...]}，按本包用途提交 text 的 body、file 的 path 或 operation 的 summary。保留业务 output 供下游调用。',
+    ...(nativeProtocol?[
+      '业务要求和验收标准写给执行工单的 Codex。需求、可读写目录、事务记忆、附件和网络由中台在运行时提供，以本单实际授权为准。装配时不要求提供这些值，业务脚本不预判工单是否完成。',
+      '当原生会话只返回正文时，将原文放在首个 text 交付项的 body 中，包括进展或阻塞说明。交付文件使用宿主签发的 ref 和安全短名 name，SDK 的 file.path 为 outputs/ 加导出短名，不拼接 sourceName 或物理目录。工单要求的目录层级在实际工作区保留，需要整树下载时可按工单约定交付保留相对路径的归档。',
+    ]:[
+      '只按用户当前的期望设计少量代表性固定用例，一项简单委托可用一例。只检查实际承诺且可观察的结果。不要添加额外范围、主观评分、固定措辞、报告或证明文件。开放任务用固定的运行时回复检验交付过程，样例只供测试。',
+      '每个 case 的 expectations 填本例实际检查的用户期望原文（从下方用户期望列表选择）；required 只用于承诺的基本功能。inputJson 填含 brief 的 JSON 对象字符串。expect 用 JSON Pointer 和 equals、contains 或 artifact 检查最终 Action 的实际值。valueJson 是 JSON 编码后的字符串。固定回复放 replies；如果使用原生会话，第一项为 {kind:"native",valueJson:JSON.stringify({text:"本例回复",files:[]})}，文件可提供 {name,mediaType,content}。',
+    ]),
     'inputFields 只列 brief、referenceMaterials 之外需要的字段，resultFields 与 finish.output 的业务字段对应。每项含 name、description 以及 type 或 schemaJson。保持用户未要求更改的既有接口和行为。',
     '用户期望：'+JSON.stringify(expectations),confirmed,sdkText,
     editBase?'基于所选版本修改。sourcePatch.baseSha256 引用该版本摘要，edits 的 before 为源码中唯一的原始片段，after 为新内容。无须更改业务代码时 edits=[]。':'source 填完整业务脚本。',
@@ -507,7 +514,7 @@ export async function generateCandidate(input:{config:AssemblyConfig;workspacePa
       if(!replay){
         await record({number:attempt,state:'writing',correction,issues:[...issues],offline});
         const fixedDirections=fixedSource?'本次显式采用操作者已导入的完整业务实现。以下源码按摘要冻结并逐字封存。阅读其行为，按本次确认的业务规范生成输入输出字段、必需用例及获准的原生交接说明。回复只填写所给 schema 字段。须检验该实现能否满足每一项明确要求，同样执行实际制品验证。\n'+fixedSource:'';
-        const scriptDirections='inputBindings 仅供本次生成核对必需输入。对工作流程、nativeInstructions 和脚本实际依赖的输入列出 input、owner、source、resource，与中台来源目录及已选资源核对；没有这类输入时填 []。scripts 是本版随包提供的真实脚本文件列表，每项填写 scripts/ 下的相对 path 和完整 UTF-8 content。根据当前委托和 bundledScriptPaths 提交实际文件，勿只在交接说明内嵌代码。脚本输入必须与中台实际工具定义一致。无脚本时填 []。'+
+        const scriptDirections='清单标注 packagePath 的文件自动封入包，原样复用时无需返回其正文。仅需适配时返回同名完整脚本或另写入口，不要返回隐藏配置或用占位符覆盖原文件。把命令、参数与配置路径写入运行说明。已随包的配置和程序本身不是外部输入，不列入 inputBindings。仅在依赖脚本执行结果时可声明 source=package_script、owner=runtime、resource=null。除 authorized_resource 外 resource 必须为 null，不填文件路径。inputBindings 仅供本次生成核对必需输入。对工作流程、nativeInstructions 和脚本实际依赖的输入列出 input、owner、source、resource，与中台来源目录及已选资源核对；没有这类输入时填 []。scripts 是本版随包提供的真实脚本文件列表，每项填写 scripts/ 下的相对 path 和完整 UTF-8 content。根据当前委托和 bundledScriptPaths 提交实际文件，勿只在交接说明内嵌代码。脚本输入必须与中台实际工具定义一致。无脚本时填 []。'+
           (native?'原生会话在 /work/inputs/package/<path> 只读挂载文件。通过 middleground.run_package_script 以声明的相对路径调用，并按实际回执报告执行结果。':'本包关闭了原生会话，可随包交付源文件。工单程序不得声称运行了这些文件。');
         if(!locked)body=await model([prompt,scriptDirections,input.previous?.scripts?.length?'前版封存脚本：'+JSON.stringify(input.previous.scripts):'',correction,fixedDirections].filter(Boolean).join('\n'),fixedSource?fixedProposal:editBase?editProposal:proposal);
       }
@@ -543,14 +550,23 @@ export async function generateCandidate(input:{config:AssemblyConfig;workspacePa
         if(audit.workspaceSource&&inheritedHandoff)audit.workspaceSource.nativeInstructionEditCount=nativeInstructionEdits?.length??0;
       }
       if(!Value.Check(proposal,draft))throw new Error('生成内容缺少所需字段或字段格式错误。请检查 '+(Value.Errors(proposal,draft).First()?.path||'/')+'。');
-      checkAssemblyInputBindings(draft.inputBindings,config,input.nativeAvailable,config,input.resourceOptions);
+      checkAssemblyInputBindings(draft.inputBindings,config,input.nativeAvailable,config,input.resourceOptions,
+        nativeProtocol?input.uploadedAssets?.map(file=>file.path):[]);
       delete draft.inputBindings;
       draft.scripts??=input.previous?.scripts??[];
-      if(!draft.scripts.length && requestsBundledScript(config.description,config.workflow,...config.criteria,change))
+      // Keep uploaded bytes out of model turns and repair prompts. Only the seal receives originals.
+      const uploaded=simple && native ? input.uploadedAssets??[] : [];
+      const combined=new Map(draft.scripts.map(f=>[f.path,f]));
+      for(const file of uploaded) {
+        if(file.preserve || !combined.has(file.path) || !/\.(?:py|[cm]?js|sh|bash|ts|rb|ps1|go|php|java|rs|c|cpp)$/i.test(file.path) ||
+           combined.get(file.path)!.content.includes('<随包配置>')) combined.set(file.path,file);
+      }
+      const scripts=[...combined.values()];
+      if(!scripts.length && requestsBundledScript(config.description,config.workflow,...config.criteria,change))
         throw new Error('用户要求内置脚本，请在 scripts 中返回实际文件路径和完整脚本正文。');
-      checkedScripts(draft.scripts,config.bundledScriptPaths);
-      checkScriptInvocation(config,draft.scripts.map(s=>s.path),config.workflow,...config.criteria);
-      checkRuntimeRequirements(draft.nativeInstructions);
+      checkedScripts(scripts,config.bundledScriptPaths,uploaded);
+      checkScriptInvocation(config,scripts.map(s=>s.path),config.workflow,...config.criteria);
+      checkAgentRequirements(native,draft.nativeInstructions);
       for(const test of draft.cases)for(const check of test.expect){delete check.basis;delete check.advisory;}
       const priorChecks=locked?[]:offline?.cases??input.resumedAuthor?.checkedCases??[];
       const generated:GeneratedAgency={...draft,cases:simple?[]:inheritCases(baseline,inheritCases(priorChecks,draft.cases))};
@@ -577,11 +593,12 @@ export async function generateCandidate(input:{config:AssemblyConfig;workspacePa
         }
         if(proposed.some(test=>excludedNames.has(test.name)))throw new Error('新用例与本次移除的旧用例重名，请按新期望另行命名。');
         generated.cases=versionFixedCases(baseline,proposed,newExpectations,config.version,input.promoteFixedCase);
+        if(nativeProtocol&&!generated.cases.length)generated.cases=[nativeHandoffCase()];
         validate(generated);
         const contracts=candidateContracts(generated);
         const code=compile(generated.source);
         phase='保存智能体版本';
-        return await seal(input.packagePath,config,resources,generated,code,input.signal,capabilityCatalog,contracts,undefined,legacyKeys,legacyGrants);
+        return await seal(input.packagePath,config,resources,{...generated,scripts},code,input.signal,capabilityCatalog,contracts,undefined,legacyKeys,legacyGrants,uploaded);
       }
       const interfaces=[{id:'SDK',text:sdkText},...resources.mcpTools.flatMap(t=>[
         {id:t.id+'/input',text:JSON.stringify(t.inputSchema??{})},{id:t.id+'/output',text:JSON.stringify(t.outputSchema??{})}]),

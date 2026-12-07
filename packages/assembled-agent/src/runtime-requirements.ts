@@ -113,6 +113,15 @@ export function checkMandatoryRuntimeRequest(text:string) {
   }
 }
 
+export function checkAgentRequirements(native:boolean|undefined,...texts:(string|undefined)[]) {
+  if(!native)return checkRuntimeRequirements(...texts);
+  // Codex receives host paths at dispatch. A package script or a user-supplied mount is a different channel.
+  checkRuntimeRequirements(...texts.map(text=>text?.split(/([。；;，,！？!?\n])/u).map(clause=>{
+    if(/用户|操作者|挂载|随包脚本|业务脚本|归档目录/u.test(clause))return clause;
+    return userRequestForCapabilityCheck(clause);
+  }).join('')));
+}
+
 export function checkRuntimeRequirements(...texts:(string|undefined)[]) {
   for(const text of texts){
     if(!text) continue;
