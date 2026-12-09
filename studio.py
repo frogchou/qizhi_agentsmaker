@@ -224,7 +224,7 @@ class Studio:
 
     def _author(self,op,project,messages,mode):
         try:
-            self._progress(op,"running","正在读取当前测试中台的装配能力")
+            self._progress(op,"running","正在核对中台可用的工具、知识库和构建环境")
             contract=self.contract()
             preserve_unknown_selections(project,contract["options"])
             with tempfile.TemporaryDirectory(dir=self.store.root) as tmp:
@@ -236,6 +236,8 @@ class Studio:
                 context={"materials":frozen["files"],"previous":previous}
                 if mode=="confirm":
                     config=project["draft"]["config"]
+                    self._progress(op,"running",f'已读取草稿 v{project["version"]}，共 {len(frozen["files"])} 份资料、{len(config.get("criteria",[]))} 项验收要求。'+
+                                   ("将基于已有版本更新。" if previous else "将创建新的智能体包。"))
                 else:
                     self._progress(op,"running","本机 Codex 正在阅读本轮对话与草稿")
                     proposal=engine({"action":"propose","work":tmp,"project":project,"messages":messages,"options":contract["options"],
@@ -261,15 +263,18 @@ class Studio:
                 build=contract["agentRules"].get("build")
                 if not build:
                     raise ApiError(503,"测试中台尚未配置装配构建镜像")
-                self._progress(op,"running","正在根据工作说明生成候选并检查智能体包")
+                self._progress(op,"running","正在核对草稿中选用的资源版本与接口")
                 lock=resource_references(config,contract["options"])
                 if mode=="confirm" and (reviewed:=project["draft"].get("resourceReferences")) is not None and reviewed!=lock:
                     raise ApiError(409,"已核对草稿的资源摘要已改变，请重新核对草稿后再生成")
                 if mode=="confirm" and (reviewed_caps:=project["draft"].get("capabilityContracts")) is not None and reviewed_caps!=capability_contracts(config,contract["options"]):
                     raise ApiError(409,"已核对草稿的能力契约已改变，请重新核对草稿后再生成")
                 fixed_options=fixture_options(lock,contract["options"])
+                self._progress(op,"running","资源检查通过，正在根据工作流程生成智能体程序和运行配置")
                 sealed=engine({"action":"generate","config":config,"build":build,"resources":lock,"work":tmp,"path":str(candidate),
-                               "instruction":project["instruction"],"options":contract["options"],"resourceOverrides":project["resourceOverrides"],**context},lambda msg:self._progress(op,"running",msg))
+                               "instruction":project["instruction"],"options":contract["options"],"resourceOverrides":project["resourceOverrides"],
+                               "platformRules":{"transactions":contract.get("transactions")},**context},lambda msg:self._progress(op,"running",msg))
+                self._progress(op,"running","程序和接口检查通过，正在保存版本与文件清单")
                 digest=sealed["packageDigest"]
                 with self.store.connection(True) as db:
                     self.save_candidate(db,candidate,project["agentId"],project["version"],project["displayName"],digest)
@@ -286,13 +291,13 @@ class Studio:
                                    (project["agentId"],project["version"],project["revision"]))
                     summary="候选已生成并通过固定用例"
                     if config.get("useRuntimeNative") and config.get("acceptanceModel")=="package_expectations":
-                        summary="候选已生成，包和原生会话接口检查通过。业务要求请在实际工单中验证。"
+                        summary="智能体包已生成，可发布到中台。业务效果请在实际工单中验证。"
                     db.execute("UPDATE operations SET state='completed',message=?,digest=? WHERE id=?",
                                (summary if mode=="confirm" else proposal.get("reply") or summary,digest,op))
         except Exception as exc:
             self._progress(op,"failed",str(exc))
 
-    def package(self, key, digest):
+    def archive(self, key, digest):
         import io
         row=self.store.candidate(key,digest)
         root=self.candidate_dir(digest)
@@ -301,8 +306,12 @@ class Studio:
             for path in sorted(root.rglob("*")):
                 if path.is_file() and not path.is_symlink():
                     archive.write(path,path.relative_to(root).as_posix())
-        return {"agentId":key,"version":row["version"],"packageDigest":digest,
-                "archiveBase64":base64.b64encode(output.getvalue()).decode("ascii")}
+        return row["version"],output.getvalue()
+
+    def package(self, key, digest):
+        version,archive=self.archive(key,digest)
+        return {"agentId":key,"version":version,"packageDigest":digest,
+                "archiveBase64":base64.b64encode(archive).decode("ascii")}
 
     def inspect_package(self,key,digest,entry=None,page="0"):
         self.store.candidate(key,digest)

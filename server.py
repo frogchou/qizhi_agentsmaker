@@ -100,6 +100,8 @@ class Handler(BaseHTTPRequestHandler):
                 return studio.workspace(key,selected=selected)
             case ("POST",["agents",key,"workspace"]):
                 return studio.workspace(key,data)
+            case ("PATCH",["agents",key,"draft"]):
+                return studio.store.edit_draft(key,data)
             case ("PATCH",["agents",key]):
                 return studio.update(key,data)
             case ("DELETE",["agents",key]):
@@ -112,6 +114,17 @@ class Handler(BaseHTTPRequestHandler):
                 return studio.store.operation(op)
             case ("POST",["agents",key,"candidates"]):
                 return studio.import_candidate(key,data)
+            case ("GET",["agents",key,"candidates",digest,"archive"]):
+                studio.inspect_package(key,digest)
+                version,archive=studio.archive(key,digest)
+                self.send_response(200)
+                self.send_header("Content-Type","application/zip")
+                self.send_header("Content-Length",str(len(archive)))
+                self.send_header("Content-Disposition",f'attachment; filename="{key}-{version}-{digest[:12]}.zip"')
+                self.send_header("Cache-Control","no-store")
+                self.end_headers()
+                self.wfile.write(archive)
+                return None
             case ("GET",["agents",key,"candidates",digest,"files"]):
                 return studio.inspect_package(key,digest)
             case ("GET",["agents",key,"candidates",digest,"files",entry]):

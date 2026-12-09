@@ -136,13 +136,18 @@ async function authoringArguments(input: CodexRunInput, command: string, prefix:
 type ProcessOutput = { stdout: string; stderr: string };
 
 class CodexProcessError extends Error {
-  public constructor(message: string, public readonly output: ProcessOutput) { super(message); }
+  public readonly output:{stdout:number;stderr:number};
+  public constructor(message:string,output:ProcessOutput) {
+    super(message);
+    this.output={stdout:Buffer.byteLength(output.stdout),stderr:Buffer.byteLength(output.stderr)};
+  }
 }
 
-async function writeLogs(workspacePath: string, output: ProcessOutput): Promise<void> {
+async function writeLogs(workspacePath: string, output: ProcessOutput | CodexProcessError['output']): Promise<void> {
+  const metadata=(stream:string|number)=>JSON.stringify({bytes:typeof stream==='number'?stream:Buffer.byteLength(stream)});
   await Promise.all([
-    writeFile(join(workspacePath, '.mg-codex-stdout.log'), output.stdout, 'utf8'),
-    writeFile(join(workspacePath, '.mg-codex-stderr.log'), output.stderr, 'utf8'),
+    writeFile(join(workspacePath, '.mg-codex-stdout.log'), metadata(output.stdout), 'utf8'),
+    writeFile(join(workspacePath, '.mg-codex-stderr.log'), metadata(output.stderr), 'utf8'),
   ]);
 }
 
@@ -182,7 +187,7 @@ function runProcess(command: string, args: string[], prompt: string, cwd: string
       const text = chunk.toString();
       if (text.trim()) {
         lastOutputAt = Date.now();
-        void Promise.resolve(onOutput?.({ stream, chunk: text.slice(-4_000) })).catch(() => undefined);
+        void Promise.resolve(onOutput?.({ stream, chunk: '[output '+chunk.byteLength+' bytes]' })).catch(() => undefined);
       }
     };
     child.stdout.on('data', (chunk: Buffer) => { stdout = appendBounded(stdout, chunk); publish('stdout', chunk); });
@@ -277,7 +282,7 @@ function runProcess(command: string, args: string[], prompt: string, cwd: string
       else if (finalOutputReady) resolve({ stdout, stderr });
       else if (timedOut) reject(new CodexProcessError(`Codex runtime timed out after ${timeoutMs ?? 'the configured limit'}ms.`, { stdout, stderr }));
       else if (code === 0) resolve({ stdout, stderr });
-      else reject(new CodexProcessError(`Codex runtime exited with code ${code ?? 'unknown'}: ${stderr.slice(-2_000)}`, { stdout, stderr }));
+      else reject(new CodexProcessError(`Codex runtime exited with code ${code ?? 'unknown'}`, { stdout, stderr }));
     });
   });
 }

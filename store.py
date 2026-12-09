@@ -47,6 +47,17 @@ class Store:
                 CREATE TABLE IF NOT EXISTS operations (
                     id TEXT PRIMARY KEY, agent TEXT NOT NULL REFERENCES agents(id), revision INTEGER NOT NULL,
                     instruction TEXT NOT NULL, state TEXT NOT NULL, message TEXT NOT NULL DEFAULT '', digest TEXT);
+                CREATE TABLE IF NOT EXISTS operation_progress (
+                    id INTEGER PRIMARY KEY, operation TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+                    state TEXT NOT NULL, message TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
+                CREATE INDEX IF NOT EXISTS progress_order ON operation_progress(operation,id);
+                CREATE TRIGGER IF NOT EXISTS generation_progress AFTER UPDATE OF state,message ON operations
+                WHEN (OLD.state<>NEW.state OR OLD.message<>NEW.message)
+                    AND NOT EXISTS(SELECT 1 FROM authoring_actions WHERE operation=NEW.id AND kind='message')
+                BEGIN
+                    INSERT INTO operation_progress(operation,state,message) VALUES(NEW.id,NEW.state,NEW.message);
+                END;
                 CREATE UNIQUE INDEX IF NOT EXISTS one_generation ON operations(agent) WHERE state IN ('queued','running');
                 CREATE TABLE IF NOT EXISTS candidates (
                     digest TEXT PRIMARY KEY, agent TEXT NOT NULL REFERENCES agents(id), version TEXT NOT NULL, name TEXT NOT NULL);
@@ -132,6 +143,37 @@ class Store:
                        (key, string(data, "displayName", 160), string(identity, "version", 32, VERSION), description(data)))
             db.execute("INSERT INTO project_resource_overrides VALUES(?,'{}')",(key,))
             return self.view(self.agent(key, db), db,True)
+
+    def edit_draft(self, key, data):
+        fields={"displayName":160,"description":16000,"workflow":40000,"capability":160}
+        if set(data)!=set(fields)|{"revision","criteria"} or type(data["revision"]) is not int:
+            raise ApiError(400,"请提交草稿修订号和全部五项内容")
+        values={k:string(data,k,limit) for k,limit in fields.items()}
+        if not re.fullmatch(r"(?!platform\.)[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+",values["capability"]):
+            raise ApiError(400,"能力标识请使用英文小写点分格式，例如 report.create")
+        criteria=data["criteria"]
+        if not isinstance(criteria,list) or len(criteria)>128 or any(not isinstance(x,str) or not x.strip() or len(x)>1600 for x in criteria):
+            raise ApiError(400,"验收要求最多 128 项，每项 1 到 1600 字")
+        values["criteria"]=[x.strip() for x in criteria]
+        if len(set(values["criteria"]))!=len(criteria):
+            raise ApiError(400,"验收要求不可重复")
+        with self.connection(True) as db:
+            row=self.agent(key,db)
+            draft=conversation.draft_view(db,row)
+            if row["revision"]!=data["revision"] or not draft["canGenerate"] or not draft["config"]:
+                raise ApiError(409,"草稿已更新或尚未就绪，请刷新并核对草稿")
+            if db.execute("SELECT 1 FROM operations WHERE agent=? AND state IN ('queued','running')",(key,)).fetchone():
+                raise ApiError(409,"请等待当前装配操作完成")
+            config=draft["config"]
+            config.update(values)
+            if "criterionPolicies" in config:
+                config["criterionPolicies"]=[p for p in config["criterionPolicies"] if p["requirement"] in values["criteria"]]
+            draft.pop("canGenerate")
+            draft["requestedChange"]="以手动保存的草稿为准，按其中的职责、流程和验收要求生成，保留适用的已选资源与脚本。"
+            db.execute("UPDATE agents SET name=?,description=?,revision=revision+1 WHERE id=?",(values["displayName"],values["description"],key))
+            db.execute("UPDATE authoring_drafts SET revision=revision+1,content=? WHERE agent=? AND version=?",
+                       (json.dumps(draft,ensure_ascii=False),key,row["version"]))
+            return self.view(self.agent(key,db),db,True)
 
     def update(self, key, data):
         with self.connection(True) as db:
@@ -243,6 +285,8 @@ class Store:
                 db.execute("UPDATE agents SET revision=revision+1 WHERE id=?",(key,))
                 project["revision"]+=1
                 conversation.append(db,project,op,"user",instruction)
+            if mode!="message":
+                db.execute("INSERT INTO operation_progress(operation,state,message) VALUES(?,'queued','已接收生成请求，等待开始')",(op,))
             if mode=="legacy" and not messages:
                 history=db.execute("""SELECT o.instruction,o.message FROM operations o LEFT JOIN authoring_actions a ON a.operation=o.id
                                       WHERE o.agent=? AND o.id<>? AND coalesce(a.kind,'generate')='generate'
@@ -260,7 +304,9 @@ class Store:
                                 FROM operations o LEFT JOIN authoring_actions a ON a.operation=o.id WHERE o.id=?""",(op,)).fetchone()
             if not row:
                 raise ApiError(404,"找不到生成记录")
-            return dict(row)
+            events=db.execute("""SELECT state,message,created_at AS createdAt FROM operation_progress
+                                 WHERE operation=? ORDER BY id DESC LIMIT 200""",(op,)).fetchall()
+            return {**dict(row),"progress":[dict(event) for event in reversed(events)]} if events else dict(row)
 
     def candidate(self, key, digest):
         if not isinstance(digest,str) or not DIGEST.fullmatch(digest):

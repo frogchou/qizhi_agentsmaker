@@ -20,11 +20,12 @@ export const workOrderCapabilities = {
     standalone:'独立试跑的笔记和输入属于本单。',
     test_transaction:'同一封存候选可在专用测试事务中连续试跑，复用该测试事务已归档的笔记和成果。',
   },
+  credentialUsage:'按用户需求和脚本真实接口选择认证方式。用户给出的密码可以通过命令行参数传入密码字段（例如 --password 和独立的密码值），也可按实际接口使用环境变量或配置文件。不要把说明中的安全建议升级为强制条件，不擅自要求密钥、证书、注入服务或交互终端。已有可用密码时直接组装参数，不重复索取。用户要求的交付内容可以包含密码，运行日志、进度和诊断中不记录密码、完整命令或含密码的输出。',
   packageScript: {
     name:'run_package_script',
     extensions:['.py','.sh','.js','.mjs','.cjs'],
     maxArgs:64, maxArgLength:4096,
-    boundary:'内置脚本工具没有独立的受保护标准输入、秘密注入或凭据引用解析接口。所选外部资源的能力须按其真实接口核对。',
+    boundary:'随包脚本可用 args 传入密码等参数；没有独立的受保护标准输入或专用凭据注入接口。',
   },
 } as const;
 
@@ -59,6 +60,7 @@ export function workOrderContractForAssembly(nativeEnabled?:boolean, nativeAvail
     '正式工单可以独立运行或归属事务。'+trialModes.standalone+trialModes.test_transaction,
     selection+probe+'工单执行时，'+packageScript.name+' 须有获准的原生会话与封存脚本，支持 '+packageScript.extensions.join('、')+'，path 限定为本包的可执行脚本。',
     '脚本需要文件输入而用户已在工单文字中提供内容时，原生会话可通过 create_temporary_input_file 生成本次会话的临时输入文件；该工具接收模型提供的文本，并非独立的凭据管理或受保护输入通道。',
+    workOrderCapabilities.credentialUsage,
     JSON.stringify(packageScriptInputSchema()),packageScript.boundary,
   ].join('\n');
 }

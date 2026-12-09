@@ -48,9 +48,9 @@ test('native assembly checks the reply interface without inventing a development
       criteria:['保留工单要求的目录层级'],skills:[],mcpTools:[],datasetIds:[],capabilities:[],
       useRuntimeNative:true,acceptanceModel:'package_expectations'};
     const source='export function run(job){return {kind:"finish",output:{},delivery:{version:1,items:[{kind:"text",format:"text",body:job.native.text}]}}}';
-    let calls=0;
-    const runner={run:async()=>{
-      calls++;
+    const requests=[];
+    const runner={run:async({prompt})=>{
+      requests.push(prompt);
       return {lastMessage:JSON.stringify({source,nativeInstructions:config.workflow,inputFields:[],resultFields:[],
         inputBindings:[{input:'随包检查程序',owner:'runtime',source:'package_script',resource:'scripts/task.py'}],
         cases:[{name:'按相对路径交付开发文件',required:true,inputJson:'{"brief":"开发软件"}',files:[],replies:[],
@@ -59,13 +59,16 @@ test('native assembly checks the reply interface without inventing a development
     const packagePath=join(dir,'candidate');
     const materials=[{path:'demo/config.json',content:'{"token":"fixture-9342"}'},{path:'demo/scripts/task.py',content:'print("demo")'},{path:'demo/.env',content:'API_KEY=fixture-589'}];
     const {workspace,assets}=await authoringWorkspace(config.agentId,materials);
-    const sealed=await generateCandidate({config,packagePath,runner,workspacePath:dir,workspace,uploadedAssets:assets,resources:{skills:[],mcpTools:[]}});
+    const sealed=await generateCandidate({config,packagePath,runner,toolResults:{version:1,encoding:"json-text",marker:"tool-result-test-marker"},workspacePath:dir,workspace,uploadedAssets:assets,resources:{skills:[],mcpTools:[]}});
     const check=await authoringWorkspace(config.agentId,[],{path:packagePath,digest:sealed.packageDigest});
     assert.doesNotMatch(JSON.stringify([check.workspace,check.sourceFiles]),/fixture-9342|fixture-589/);
     assert.equal(check.snapshot.get('scripts/config.json').toString(),materials[0].content);
     assert.equal(check.snapshot.get('scripts/task.py').toString(),materials[1].content);
     assert.equal(check.snapshot.get('scripts/agent-config-env.txt').toString(),materials[2].content);
-    assert.equal(calls,1);
+    assert.equal(requests.length,1);
+    assert.ok(requests[0].includes('tool-result-test-marker'));
+    assert.ok(requests[0].includes('JSON.parse'));
+    assert.ok(requests[0].includes('命令行参数传入密码'));
     const expectedDigest=sealed.packageDigest;
     const snapshot=await executableSnapshot(packagePath,expectedDigest);
     assert.deepEqual(snapshot.config.criteria,config.criteria);
@@ -180,13 +183,15 @@ test('resuming a legacy draft sends the same instructions as a draft with no obs
     prompts.push(prompt);
     return {lastMessage:JSON.stringify({kind:'answer',config:null,question:null,reply:'当前职责是整理月报。',inputBindings:[]})};
   }};
-  const request={workspacePath,runner,description:'整理月报',messages:[{role:'user',content:'当前职责是什么？'}]};
+  const request={workspacePath,runner,options:{platformContract:{transactions:{toolResults:{version:1,encoding:'json-text',marker:'dialogue-marker'}}}},description:'整理月报',messages:[{role:'user',content:'当前职责是什么？'}]};
   try {
     await proposeConfig(request);
     await proposeConfig({...request,pendingRequirement:{requirement:'把文件直接保存到事务记忆目录',
       reason:'事务记忆保存的是归档记录，脚本不能直接在其中写文件。事务工作文件可供后续工单继续编辑普通项目文件，检测到的私钥和凭据文件不会同步。'}});
     assert.equal(prompts.length,2);
     assert.equal(prompts[1],prompts[0]);
+    assert.ok(prompts[0].includes('命令行参数传入密码'));
+    assert.ok(prompts[0].includes('dialogue-marker')&&prompts[0].includes('JSON.parse'));
     assert.doesNotMatch(prompts[0],/阻塞已因工作文件能力更新而失效/);
   } finally {
     await rm(workspacePath,{recursive:true,force:true});

@@ -116,7 +116,7 @@ async function main(){
       scripts:[...snapshot].filter(([path])=>path.startsWith('scripts/')).map(([path,bytes])=>publicMaterial({path,content:bytes.toString('utf8')})),
       feedback:input.instruction,assertions:[],findings:[]};
   }
-  const sealed=await generateCandidate({workspacePath,workspace,uploadedAssets:assets,config:input.config,packagePath:input.path,resources:input.resources,previous,
+  const sealed=await generateCandidate({workspacePath,workspace,toolResults:input.platformRules?.transactions?.toolResults,uploadedAssets:assets,config:input.config,packagePath:input.path,resources:input.resources,previous,
     requestedChange:input.instruction,capabilityCatalog:input.options.capabilities,resourceOptions:input.options,manualResources:input.resourceOverrides,nativeAvailable:input.options.runtimeNative?.available,onProgress});
   onProgress?.('正在检查封存包和交付接口');
   const report=await runAssertions({packagePath:input.path,expectedDigest:sealed.packageDigest,workspacePath:join(workspacePath,'checks'),resourceOptions:input.options});

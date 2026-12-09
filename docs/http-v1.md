@@ -1,5 +1,11 @@
 # 装配平台交互说明 v1
 
+## 中台动态工具回执
+
+装配对话与封包生成都读取中台 `GET /v1/assembly-platform/contract` 的 `transactions.toolResults`。此字段可选。旧中台缺少该字段时，以运行时公布的工具说明为准。回执属于执行阶段，装配时无需真实工单、路径或回执。
+
+`version=1` 的 `middleground` 工具通过 `contentItems[0].text` 传递 JSON 文本。调用端先取文本再解码，已解码对象可直接使用。创建临时文件后核对 `path` 为非空字符串。运行脚本后核对 `exitCode`，按脚本约定处理 `stdout` 和 `stderr`。只有 `invalid_arguments` 且 `executed=false`、`retryable=true` 时才按 `field` 和 `message` 修正参数重试。不得自动重复结果不明的外部写入。
+
 桌面为装配平台保存单独地址和 Key，所有请求携带该目标的 Bearer 凭据。装配服务通过服务器侧的集成凭据连接中台。同一套中台可同时处理试跑和送审。
 
 ## 桌面接口
@@ -17,8 +23,10 @@
 | GET /agents/{id}/workspace | 返回 agentId、revision、basePackageDigest、files、sourceFiles 和 skipped。可用查询参数 basePackageDigest 查看本工程较早的封包。 |
 | POST /agents/{id}/workspace | 传 revision 和 files，每项为 {path,content}。路径相对于导入资料根目录，同名文件替换，未提交的文件保留。成功返回更新后的工作区。上传会递增项目修订号，当前可生成的草稿保留就绪状态。旧修订返回 409。 |
 | POST /agents/{id}/messages | 传 message、requestId，可选 revision、basePackageDigest。异步返回 operationId、state。刷新详情即可恢复用户消息和完成后的助手答复。 |
+| PATCH /agents/{id}/draft | 提交当前 revision 及 displayName、description、workflow、capability、criteria 五个字段，返回更新后的项目详情。仅可编辑已就绪草稿。名称和职责同步到项目，保留资源、脚本、绑定与基线，已封存包不变。验收要求为去重字符串数组，原文未变的要求保留策略。修订过期或有进行中的操作返回 409。 |
 | POST /agents/{id}/generate | 对话客户端传 revision 和 requestId，确认当前可生成草稿。旧客户端继续传 instruction 以及可选 basePackageDigest，按原有单次工作说明流程生成。两者都返回 operationId、state。 |
-| GET /operations/{operationId} | 返回 operationId、kind（message 或 generate）、state、message 和 packageDigest。状态为 queued、running、completed 或 failed；工作阶段、答复或失败原因记录在 message。成功生成候选时返回摘要。 |
+| GET /operations/{operationId} | 返回 operationId、kind（message 或 generate）、state、message 和 packageDigest。状态为 queued、running、completed 或 failed；工作阶段、答复或失败原因记录在 message。成功生成候选时返回摘要。新生成记录另含 progress，按时间正序给出最近 200 条阶段变化，每条包括 state、message、createdAt（UTC）。历史记录没有事件时读取 message。 |
+| GET /agents/{id}/candidates/{packageDigest}/archive | 验证项目归属与封存摘要后返回 application/zip 附件，包含包内完整配置和脚本。使用与发布相同的文件树。下载者可能读到配置中的凭据，请妥善保管。 |
 | POST /agents/{id}/candidates | 导入已封存候选，传 packageDigest 和 archiveBase64，返回项目、版本和摘要。 |
 | POST /uploads | multipart 的 file 字段；返回 upload 对象。 |
 | POST /agents/{id}/trials | 传 packageDigest、requestId、goal，可选 trialMode、input、inputIds；返回 trialId、taskId 及状态。 |
@@ -28,6 +36,8 @@
 | POST /trials/{trialId}/accept | 提交 feedback、可选 reviewId，服务保存认可后的签名回执。 |
 | POST /agents/{id}/releases | 人工提审传 `{submissionMode:"manual_review",packageDigest,trialId?}`。以所选封存版本为准，未指定试跑时取该版本最近一次记录。未试跑、试跑未通过或测试中台暂不可用均可提交。旧客户端仍可只传 trialId，使用该试跑的签名认可回执。响应含工厂 status。同一智能体 ID 和版本已登记相同摘要时，工厂返回已有状态及 `reused=true`，保留原提审材料。版本已退役、已登记不同摘要或低于历史版本时返回 409，提示升级版本、重新生成后再提审。 |
 | GET /agents/{id}/releases/{version} | 刷新正式中台登记状态，更新本地显示。 |
+
+新版桌面在组装页直接使用所选包的摘要提交人工审核，不再创建试跑。历史试跑接口供旧版兼容和回执查询。
 
 ### 多轮对话和确认生成
 

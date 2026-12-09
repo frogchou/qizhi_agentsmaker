@@ -45,7 +45,7 @@ class MiddleFixture:
                 raise rows
             return {"items":rows}
         assert (method,route)==("GET","contract")
-        return {"role":self.base,"apiVersion":1,"options":{"capabilities":self.capabilities},"agentRules":{"build":{"image":"fixture"}}}
+        return {"role":self.base,"apiVersion":1,"transactions":{"toolResults":{"version":1,"encoding":"json-text"}},"options":{"capabilities":self.capabilities},"agentRules":{"build":{"image":"fixture"}}}
 
 
 class ConversationTests(unittest.TestCase):
@@ -123,7 +123,7 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(ready["resourceOverrides"],{})
         self.assertEqual(ready["draft"]["config"]["skills"],["guide@1.0.0"])
         self.assertEqual(ready["draft"]["config"]["datasetIds"],["kb"])
-        self.assertIn("transactions",self.calls[-1]["platformRules"])
+        self.assertEqual(self.calls[-1]["platformRules"]["transactions"]["toolResults"]["encoding"],"json-text")
         saved_skill=formal["skills"]
         formal["skills"]=ApiError(503,"目录暂不可用")
         self.message("draft","offline-directory");self.studio.jobs.run()
@@ -249,6 +249,7 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(self.http_call("POST",self.url+"/generate",data)[1],received)
         self.studio.jobs.run()
         self.assertEqual(self.calls[-1]["action"],"generate")
+        self.assertIn("transactions",self.calls[-1]["platformRules"])
         self.assertEqual(self.calls[-1]["config"],ready["draft"]["config"])
         self.assertEqual(self.calls[-1]["instruction"],"use email")
         self.assertEqual(self.http_call("POST",self.url+"/generate",data)[1],{**received,"state":"completed"})
