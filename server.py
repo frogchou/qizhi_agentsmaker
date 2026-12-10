@@ -12,6 +12,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from studio import ApiError, Store, Studio
+from unpack import MAX_WIRE
+from workspace_assets import MAX_ZIP
 
 
 def body(handler, limit):
@@ -79,9 +81,17 @@ class Handler(BaseHTTPRequestHandler):
             if not content_type.startswith("multipart/form-data;"):
                 raise ApiError(400,"请使用 file 字段上传附件")
             return studio.test.call("POST","trials/uploads",body(self,101*1024*1024),content_type=content_type)
+        if method=="POST" and len(parts)==3 and parts[0]=="agents" and parts[2]=="workspace-zip":
+            if self.headers.get_content_type()!="application/zip":
+                raise ApiError(415,"请提交 application/zip 原始文件")
+            query=parse_qs(urlsplit(self.path).query,keep_blank_values=True)
+            revisions=query.get("revision",[])
+            if set(query)!={"revision"} or len(revisions)!=1 or not re.fullmatch(r"[1-9][0-9]{0,17}",revisions[0]):
+                raise ApiError(400,"请在查询参数中提供有效的 revision")
+            return studio.workspace_zip(parts[1],int(revisions[0]),body(self,MAX_ZIP))
         data={}
         if method in ("POST","PATCH"):
-            raw=body(self,16*1024*1024 if parts[-1]=="candidates" else 512*1024)
+            raw=body(self,MAX_WIRE if len(parts)==3 and parts[0]=="agents" and parts[2]=="candidates" else 512*1024)
             try:
                 data=json.loads(raw) if raw else {}
             except (ValueError,UnicodeError) as exc:

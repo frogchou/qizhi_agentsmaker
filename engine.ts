@@ -5,7 +5,7 @@ import { proposeConfig, generateCandidate } from './packages/assembled-agent/src
 import { editableNativeInstructions, readSnapshot } from './packages/assembled-agent/src/package.js';
 import { runAssertions } from './packages/assembled-agent/src/examples.js';
 import type { PreviousCandidate } from './packages/assembled-agent/src/types.js';
-import { authoringWorkspace, mergeWorkspace, publicMaterial } from './workspace.js';
+import { authoringWorkspace, mergeWorkspace, publicMaterial,sensitive } from './workspace.js';
 
 function dialogueCatalog(options:Record<string,any>,config:Record<string,any>,messages:{content:string}[]){
   const result={...options};
@@ -89,9 +89,10 @@ async function main(){
   if(input.action==='check') {
     return runAssertions({packagePath:input.path,expectedDigest:input.digest,workspacePath,resourceOptions:input.resourceOptions});
   }
+  if(input.action==='classifyWorkspacePreviews')return {sensitivePaths:input.files.filter(sensitive).map((f:{path:string})=>f.path)};
   if(input.action==='mergeWorkspace') return mergeWorkspace(input.current,input.files);
   const key=input.agentId??input.project?.agentId??input.config?.agentId;
-  const {workspace,snapshot,sourceFiles,assets}=await authoringWorkspace(key,input.materials??[],input.previous);
+  const {workspace,snapshot,sourceFiles,assets,skillAssets}=await authoringWorkspace(key,input.materials??[],input.previous);
   if(input.action==='workspaceSources') return sourceFiles;
   if(input.action==='propose') {
     const project=input.project;
@@ -116,7 +117,7 @@ async function main(){
       scripts:[...snapshot].filter(([path])=>path.startsWith('scripts/')).map(([path,bytes])=>publicMaterial({path,content:bytes.toString('utf8')})),
       feedback:input.instruction,assertions:[],findings:[]};
   }
-  const sealed=await generateCandidate({workspacePath,workspace,toolResults:input.platformRules?.transactions?.toolResults,uploadedAssets:assets,config:input.config,packagePath:input.path,resources:input.resources,previous,
+  const sealed=await generateCandidate({workspacePath,workspace,toolResults:input.platformRules?.transactions?.toolResults,uploadedAssets:assets,skillAssets,config:input.config,packagePath:input.path,resources:input.resources,previous,
     requestedChange:input.instruction,capabilityCatalog:input.options.capabilities,resourceOptions:input.options,manualResources:input.resourceOverrides,nativeAvailable:input.options.runtimeNative?.available,onProgress});
   onProgress?.('正在检查封存包和交付接口');
   const report=await runAssertions({packagePath:input.path,expectedDigest:sealed.packageDigest,workspacePath:join(workspacePath,'checks'),resourceOptions:input.options});

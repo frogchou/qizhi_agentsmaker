@@ -245,3 +245,30 @@ test('uploaded Skill and its references guide the draft and generated handoff wi
     assert.match(prompt,/"packagePath":"scripts\/check.py"/);
   }
 });
+
+test('the standalone seal binds original binary Skill paths, sizes and hashes',async()=>{
+  const {writeFile}=require('node:fs/promises');
+  const {createHash}=require('node:crypto');
+  const previous=process.env.MG_ASSEMBLY_IMAGE;
+  process.env.MG_ASSEMBLY_IMAGE='sha256:'+'a'.repeat(64);
+  const dir=await mkdtemp(join(tmpdir(),'asset-tree-'));
+  try {
+    const path='skill-assets/海报/模板/sample.bin',bytes=Buffer.from([0,255,17,133]);
+    const config={agentId:'binary-check',version:'1.0.0',displayName:'资料核对',capability:'binary.check',
+      workflow:'核对资料',description:'核对资料',criteria:['返回结果'],skills:[],mcpTools:[],datasetIds:[],capabilities:[]};
+    const source='export function run(job){return {kind:"finish",output:{}}}', candidate=join(dir,'candidate');
+    const sealWith=assets=>seal(candidate,config,{skills:[],mcpTools:[]},{source,cases:[],inputFields:[],resultFields:[]},compile(source),
+      undefined,[],undefined,undefined,undefined,undefined,[],assets);
+    await assert.rejects(sealWith(new Map([['skill-assets/../../escape',bytes]])));
+    const {packageDigest}=await sealWith(new Map([[path,bytes]]));
+    const snapshot=await readSnapshot(candidate,packageDigest,true);
+    assert.deepEqual(snapshot.get(path),bytes);
+    assert.deepEqual(JSON.parse(snapshot.get('build.json')).skillAssets,[{path,sizeBytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')}]);
+    assert.deepEqual((await executableSnapshot(candidate,packageDigest)).skillAssets.get(path),bytes);
+    await writeFile(join(candidate,path),Buffer.alloc(bytes.length));
+    await assert.rejects(readSnapshot(candidate,packageDigest),/摘要/);
+  } finally {
+    if(previous===undefined)delete process.env.MG_ASSEMBLY_IMAGE; else process.env.MG_ASSEMBLY_IMAGE=previous;
+    await rm(dir,{recursive:true,force:true});
+  }
+});

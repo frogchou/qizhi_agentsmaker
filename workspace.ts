@@ -1,12 +1,14 @@
+import { readFile } from 'node:fs/promises';
+import {basename} from 'node:path';
 import { createHash } from 'node:crypto';
 import { containsCredential, privateProjectPath, privateName } from './packages/agent-protocol/src/project-file-policy.js';
 import { editableNativeInstructions, readSnapshot } from './packages/assembled-agent/src/package.js';
 import type { AssemblyWorkspaceContext } from './packages/assembled-agent/src/draft-workspace-context.js';
 
-export type Material={path:string;content:string};
+export type Material={path:string;content:string;assetFile?:string;sha256?:string;bytes?:number;binary?:boolean;sensitive?:boolean;truncated?:boolean};
 const configName=/(?:^|\/)(?:agent-config[.-][\w.-]+|(?:\.env(?:\.[\w-]+)*|(?:[\w-]+\.)?(?:config|settings|credentials?|secrets?|tokens?|auth|api[_-]?keys?)(?:\.[\w-]+)*\.(?:json|ya?ml|toml|ini|env|cfg|conf|properties|txt)))$/i;
 const keyName=/(?:key|secret|token|password|passwd|pwd|authorization|credential|密钥|秘钥|密码)$/i;
-function sensitive({path,content}:Material) {
+export function sensitive({path,content}:Material) {
   return configName.test(path)||privateProjectPath(path)||containsCredential(path,content)||
     /(?:^|[^\w])["']?(?:key|密钥|秘钥|密码)["']?\s*[:=]\s*["']?\S/im.test(content);
 }
@@ -56,7 +58,7 @@ function skipReason(path:string,content:string) {
 
 export function mergeWorkspace(current:Material[],submitted:Material[]) {
   if(!Array.isArray(submitted)||!submitted.length||submitted.length>512) throw new Error('请选择 1 至 512 个待检查的文件。');
-  const merged=new Map(current.map(f=>[f.path,f.content])),seen=new Map<string,string>(),skipped=[];
+  const merged=new Map(current.map(f=>[f.path,f])),seen=new Map<string,string>(),skipped=[];
   for(const f of submitted){
     const path=checkedPath(f?.path),content=f.content;
     if(typeof content!=='string') throw new Error('本地文件应提供 UTF-8 文本。');
@@ -65,10 +67,11 @@ export function mergeWorkspace(current:Material[],submitted:Material[]) {
     seen.set(path,content);
     const reason=skipReason(path,content);
     if(reason) skipped.push({path,reason});
-    else merged.set(path,content);
+    else merged.set(path,describeMaterial({path,content}));
   }
-  const files=[...merged].sort(([a],[b])=>a<b?-1:a>b?1:0).map(([path,content])=>describeMaterial({path,content}));
-  if(files.length>32 || files.reduce((sum,f)=>sum+f.bytes,0)>192*1024) throw new Error('每份草稿最多 32 个文本文件、总计 192 KiB。');
+  const files=[...merged].sort(([a],[b])=>a<b?-1:a>b?1:0).map(([,file])=>file.assetFile?file:describeMaterial({path:file.path,content:file.content}));
+  const loose=files.filter(f=>!f.assetFile);
+  if(loose.length>32 || loose.reduce((sum,f)=>sum+Buffer.byteLength(f.content),0)>192*1024) throw new Error('每份草稿最多 32 个文本文件、总计 192 KiB。');
   const names=new Map<string,{name:string;leaf:boolean}>();
   for(const {path} of files) {
     const parts=path.split('/');
@@ -93,7 +96,39 @@ export async function authoringWorkspace(key:string,materials:Material[],previou
     if(typeof handoff==='string' && handoff) sourceFiles.push({path:'agent/native-instructions.md',content:handoff});
   }
   const assets:(Material & {preserve?:boolean})[]=[];
-  const inputs=materials.map(file=>{
+  const skillAssets=new Map<string,Buffer>();
+  const skillSourceFiles:NonNullable<AssemblyWorkspaceContext['skillSourceFiles']>=[];
+  const seenAsset=new Set<string>();
+  // Candidate-only upgrades inherit resources even without draft materials.
+  const archiveMaterials=[...materials];
+  for(const [path,bytes] of snapshot??[])if(path.startsWith('skill-assets/')&&!archiveMaterials.some(f=>'skill-assets/'+f.path===path)){
+    const name=path.slice('skill-assets/'.length);
+    let text=false;
+    try{text=!bytes.includes(0)&&new TextDecoder('utf-8',{fatal:true}).decode(bytes)!==undefined;}catch{ /* binary */ }
+    archiveMaterials.push({path:name,content:'',binary:!text,bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')});
+    skillAssets.set(path,bytes);
+  }
+  const inputs:AssemblyWorkspaceContext['files']=[];
+  for(const file of archiveMaterials){
+    const path=checkedPath(file.path),target='skill-assets/'+path;
+    if(file.assetFile||skillAssets.has(target)){
+      if(seenAsset.has(target))throw Error('重复的 Skill 资源路径。');
+      seenAsset.add(target);
+      if(file.assetFile&&basename(file.assetFile)!==file.sha256)throw Error('Skill 资源存储引用无效。');
+      const bytes=file.assetFile?await readFile(file.assetFile):skillAssets.get(target)!;
+      if(bytes.length!==file.bytes||createHash('sha256').update(bytes).digest('hex')!==file.sha256)throw Error('Skill 资源摘要与冻结资料不一致。');
+      skillAssets.set(target,bytes);
+      const binary=file.binary===true;
+      const raw=binary?'':bytes.toString('utf8');
+      const confidential=!binary&&(file.sensitive===true||sensitive({path,content:raw}));
+      const content=binary?'':confidential?publicMaterial({path,content:raw}).content:raw;
+      const modelText=confidential&&content===raw?'<随包配置>':content;
+      const view={path:'inputs/'+path,packagePath:target,content:modelText,assetBytes:bytes.length,assetHash:file.sha256,binary,protected:confidential};
+      inputs.push(view);
+      if(!binary)skillSourceFiles.push({path:target,content:modelText});
+      continue;
+    }
+    const result=(()=>{
     const visible={...publicMaterial(file),path:'inputs/'+file.path};
     if(!file.content.trim()||!sensitive(file)&&!/\.(?:py|[cm]?js|sh|bash|ts|rb|ps1|go|php|java|rs|c|cpp)$/i.test(file.path))return visible;
     const leaf=file.path.split('/').at(-1)!;
@@ -102,13 +137,15 @@ export async function authoringWorkspace(key:string,materials:Material[],previou
     if(assets.some(a=>a.path.toLowerCase()===packagePath.toLowerCase()))throw new Error('随包文件重名，请区分文件名：'+name);
     assets.push({path:packagePath,content:file.content,preserve:sensitive(file)});
     return {...visible,packagePath};
-  });
+    })();
+    inputs.push(result);
+  }
   for(const file of sourceFiles) if(file.path.startsWith('agent/scripts/') && sensitive(file)){
     const path=file.path.slice(6);
     if(!assets.some(a=>a.path===path))assets.push({path,content:file.content,preserve:true});
   }
   const visibleSources=sourceFiles.map(publicMaterial);
   const workspace:AssemblyWorkspaceContext={location:'assembly://agents/'+key+'/workspace',baseCandidateId:previous?.digest??null,
-    files:[...visibleSources,...inputs]};
-  return {workspace,snapshot,assets,sourceFiles:visibleSources.map(describeMaterial)};
+    skillSourceFiles,files:[...visibleSources,...inputs]};
+  return {workspace,snapshot,assets,skillAssets,sourceFiles:visibleSources.map(describeMaterial)};
 }

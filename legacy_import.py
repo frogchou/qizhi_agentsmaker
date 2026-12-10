@@ -1,6 +1,7 @@
 """Restore a read-only legacy assembly export into a standalone Studio store."""
 import argparse
 import base64
+from unpack import MAX_ARCHIVE
 import hashlib
 import json
 import os
@@ -105,7 +106,7 @@ def import_export(studio, directory, verify_production=False):
                 if edited:
                     raise ApiError(409, "工程已开始独立开发，保留现有生成基线")
                 path = root / "packages" / (digest + ".zip")
-                if path.resolve(strict=True) != path or not path.is_file() or path.stat().st_size > 11 * 1024 * 1024:
+                if path.resolve(strict=True) != path or not path.is_file() or path.stat().st_size > MAX_ARCHIVE:
                     raise ApiError(400, "候选 ZIP 路径或容量无效")
                 studio.import_candidate(key, {"packageDigest": digest, "archiveBase64": base64.b64encode(path.read_bytes()).decode("ascii")},
                                         expected_version=string(c["config"], "version", 32, VERSION))

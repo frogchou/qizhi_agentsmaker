@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 import conversation
+import workspace_assets
 
 
 class ApiError(Exception):
@@ -224,16 +225,25 @@ class Store:
                 raise ApiError(404, "该候选不属于当前工程")
         row = db.execute("SELECT files FROM draft_materials WHERE agent=?", (key,)).fetchone()
         return {"agentId":key, "revision":agent["revision"], "basePackageDigest":version[0] if version else None,
-                "files":json.loads(row[0]) if row else []}
+                "files":workspace_assets.materials(self.root,json.loads(row[0])) if row else []}
 
-    def save_workspace(self, key, revision, files):
+    def save_workspace(self, key, revision, files, staged=None):
         with self.connection(True) as db:
             state = self.workspace_state(key, db)
             if state["revision"] != revision:
                 raise ApiError(409, "草稿已更新，请刷新工作区后重试")
-            if state["files"] != files:
+            try:
+                workspace_assets.check_workspace(files)
+            except workspace_assets.ArchiveLimit as exc:
+                raise ApiError(413,str(exc)) from exc
+            except ValueError as exc:
+                raise ApiError(400,str(exc)) from exc
+            if staged:
+                workspace_assets.publish_assets(staged)
+            files=sorted(files,key=lambda item:item["path"])
+            if sorted(state["files"],key=lambda item:item["path"]) != files:
                 db.execute("""INSERT INTO draft_materials(agent,files) VALUES(?,?) ON CONFLICT(agent)
-                              DO UPDATE SET files=excluded.files""", (key,json.dumps(files,ensure_ascii=False)))
+                              DO UPDATE SET files=excluded.files""", (key,json.dumps(workspace_assets.manifest(files),ensure_ascii=False)))
                 db.execute("UPDATE agents SET revision=revision+1 WHERE id=?", (key,))
                 # Reference files change the generation snapshot, not the reviewed configuration.
                 # Match both version and revision so an already stale draft stays stale.
@@ -279,7 +289,7 @@ class Store:
                 raise ApiError(409, "请等待此智能体正在进行的对话或生成") from exc
             db.execute("INSERT INTO authoring_actions VALUES(?,?,?,?,?,?)",(op,key,row["version"],kind,request_id,fingerprint))
             db.execute("INSERT INTO operation_workspaces(operation,base_digest,files) VALUES(?,?,?)",
-                       (op,workspace["basePackageDigest"],json.dumps(workspace["files"],ensure_ascii=False)))
+                       (op,workspace["basePackageDigest"],json.dumps(workspace_assets.manifest(workspace["files"]),ensure_ascii=False)))
             messages=[{"role":m["role"],"content":m["content"]} for m in project.pop("messages") if m.get("outcome")!="stale"]
             if mode=="message":
                 db.execute("UPDATE agents SET revision=revision+1 WHERE id=?",(key,))

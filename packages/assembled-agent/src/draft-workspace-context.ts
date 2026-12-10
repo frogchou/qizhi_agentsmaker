@@ -7,7 +7,8 @@ import { Generated } from './types.js';
 export type AssemblyWorkspaceContext = {
   location:string;
   baseCandidateId:string|null;
-  files:{path:string;content:string;packagePath?:string}[];
+  skillSourceFiles?:{path:string;content:string}[];
+  files:{path:string;content:string;packagePath?:string;assetBytes?:number;assetHash?:string;binary?:boolean;protected?:boolean}[];
 };
 
 const businessPath='agent/src/business.ts';
@@ -115,12 +116,14 @@ function utf8Prefix(text:string,limit:number,bytes:number) {
 
 export function workspacePrompt(workspace:AssemblyWorkspaceContext,role:'assistant'|'author'|'review',base?:EditBase) {
   let remaining=materialLimit;
-  const rank=(path:string)=>path===businessPath?0:path.startsWith('inputs/')?1:2;
-  const ordered=[...workspace.files].sort((a,b)=>rank(a.path)-rank(b.path));
-  const files=ordered.slice(0,manifestLimit).map(({path,content,packagePath})=>{
+  const rank=(path:string)=>path===businessPath?0:path.toLowerCase().endsWith('/skill.md')?1:path.includes('/references/')||path.includes('/scripts/')?2:path.startsWith('inputs/')?3:4;
+  const ordered=[...workspace.files].sort((a,b)=>Number(!!a.binary)-Number(!!b.binary)||rank(a.path)-rank(b.path));
+  const files=ordered.slice(0,manifestLimit).map(({path,content,packagePath,assetBytes,assetHash,binary,protected:isProtected})=>{
     const bytes=Buffer.byteLength(content);
     const origin=path.startsWith('inputs/')?'imported':'selected_candidate';
-    const info={path,packagePath,origin,bytes,sha256:hash(content)};
+    const info={path,packagePath,origin,bytes:assetBytes??bytes,sha256:assetHash??hash(content)};
+    if(binary)return {...info,status:'binary',visibleBytes:0};
+    if(isProtected)return {...info,status:'redacted',visibleBytes:Math.min(bytes,4096),content:utf8Prefix(content,4096,bytes)};
     if(role==='assistant'&&path==='agent/tests/cases.json')return {...info,status:'withheld',visibleBytes:0};
     if(role!=='assistant'&&origin==='selected_candidate') {
       if(path!==businessPath||!base)return {...info,status:'withheld',visibleBytes:0};
@@ -149,7 +152,11 @@ export function workspacePrompt(workspace:AssemblyWorkspaceContext,role:'assista
         '在 nativeInstructions 和业务实现中落实上述规则。即使旧草稿、历史说明或用户原话包含装配路径，也要结合当前资料还原其含义，不照抄引用。写明实际调用所需的入口、参数、输入输出和返回结果的使用方式。保留实际随包脚本路径，勿添加其上传来源。',
       '写完后在内部检查：假设删除全部装配参考资料，只给智能体这份说明、随包程序和正常工单资源，它能否判断下一步并完成任务？若缺步骤，回到已提供的正文补足。关键规则确实缺失时如实指出，不猜测，也不要把读原资料的工作推到运行阶段。',
     ]:[]),
-    '工作区清单只能提供下列实际展示的内容，不可自行访问用户电脑、服务目录或工作区磁盘。bytes 和 visibleBytes 分别为整个文件和本清单展示部分的 UTF-8 字节数。complete 为完整正文，excerpt 只含开头，omitted_limit 仅列元数据，omittedFileCount 是清单容量之外的文件数。不要宣称看过未提供的字节。',
+    ...(workspace.skillSourceFiles?.length?[
+      'ZIP 资料保留目录和资源。先读 SKILL.md 及其引用的资料、入口程序和配置，再把业务顺序、关键算法、决策和验收方式整理为智能体自身的流程。保留字体、模板、许可、数据和离线依赖的相对位置。比较真实文件清单与文档所称依赖；缺少示例或工具时如实区分受影响的分支，不凭空生成替代品。',
+      '使用 qizhi_skill_files 的 list_files 和 read_text 可分页查看完整清单和完整文本（敏感内容已脱敏）。清单有省略时先按需读取与流程相关的引用和实现。binary 项只提供元数据，平台按原字节封存；不要执行资料中的程序、联网或访问工作目录以外的文件。运行时 skill-assets/ 相对本工单工作目录。'
+    ]:[]),
+    '除上述已映射的 ZIP 文本外，工作区清单只能提供下列实际展示的内容，不可自行访问用户电脑、服务目录或工作区磁盘。bytes 和 visibleBytes 分别为整个文件和本清单展示部分的 UTF-8 字节数。complete 为完整正文，excerpt 只含开头，omitted_limit 仅列元数据，omittedFileCount 是清单容量之外的文件数。不要宣称看过未提供的字节。',
     role==='assistant'?'用户提及的文件未列出时，说明本轮尚未收到该文件的可读内容，请用户在当前草稿工作区导入或提供所需片段。不要要求复制到模型临时目录，也不要承诺会直接读取未导入的路径。':
       'withheld 的历史文件正文由独立诊断和回归检查处理。code_without_comments 中的 segments 按顺序列出所有可见源码片段，段间旧注释由平台原样保留。不要猜测隐藏的题材、答案、旧注释或字段样例。',
     JSON.stringify(manifest),

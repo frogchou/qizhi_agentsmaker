@@ -22,12 +22,13 @@
 | DELETE /agents/{id} | 归档本地编辑项目。正式中台状态及封存历史保留。 |
 | GET /agents/{id}/workspace | 返回 agentId、revision、basePackageDigest、files、sourceFiles 和 skipped。可用查询参数 basePackageDigest 查看本工程较早的封包。 |
 | POST /agents/{id}/workspace | 传 revision 和 files，每项为 {path,content}。路径相对于导入资料根目录，同名文件替换，未提交的文件保留。成功返回更新后的工作区。上传会递增项目修订号，当前可生成的草稿保留就绪状态。旧修订返回 409。 |
+| POST /agents/{id}/workspace-zip?revision={revision} | 请求体为 ZIP 原始字节，Content-Type 为 application/zip。成功返回与 GET workspace 相同的结构。无效归档返回 400，修订冲突返回 409，超限返回 413。 |
 | POST /agents/{id}/messages | 传 message、requestId，可选 revision、basePackageDigest。异步返回 operationId、state。刷新详情即可恢复用户消息和完成后的助手答复。 |
 | PATCH /agents/{id}/draft | 提交当前 revision 及 displayName、description、workflow、capability、criteria 五个字段，返回更新后的项目详情。仅可编辑已就绪草稿。名称和职责同步到项目，保留资源、脚本、绑定与基线，已封存包不变。验收要求为去重字符串数组，原文未变的要求保留策略。修订过期或有进行中的操作返回 409。 |
 | POST /agents/{id}/generate | 对话客户端传 revision 和 requestId，确认当前可生成草稿。旧客户端继续传 instruction 以及可选 basePackageDigest，按原有单次工作说明流程生成。两者都返回 operationId、state。 |
 | GET /operations/{operationId} | 返回 operationId、kind（message 或 generate）、state、message 和 packageDigest。状态为 queued、running、completed 或 failed；工作阶段、答复或失败原因记录在 message。成功生成候选时返回摘要。新生成记录另含 progress，按时间正序给出最近 200 条阶段变化，每条包括 state、message、createdAt（UTC）。历史记录没有事件时读取 message。 |
 | GET /agents/{id}/candidates/{packageDigest}/archive | 验证项目归属与封存摘要后返回 application/zip 附件，包含包内完整配置和脚本。使用与发布相同的文件树。下载者可能读到配置中的凭据，请妥善保管。 |
-| POST /agents/{id}/candidates | 导入已封存候选，传 packageDigest 和 archiveBase64，返回项目、版本和摘要。 |
+| POST /agents/{id}/candidates | 导入已封存候选，传 packageDigest 和 archiveBase64，返回项目、版本和摘要。封存包传输上限为 ZIP 145 MiB、展开 144 MiB、600 项，JSON 请求体上限 200 MiB。试跑和送审传递同一封存包。 |
 | POST /uploads | multipart 的 file 字段；返回 upload 对象。 |
 | POST /agents/{id}/trials | 传 packageDigest、requestId、goal，可选 trialMode、input、inputIds；返回 trialId、taskId 及状态。 |
 | GET /trials/{trialId}、GET /trials/{trialId}/task | 查询状态、验收与工单详情。 |
@@ -54,11 +55,13 @@
 
 ### 装配时读取的工作区
 
-`files` 提供显式上传的 UTF-8 文本，`sourceFiles` 提供所选封包经摘要核验的公开业务源码、接口、测试、脚本和原生交接说明。两者的条目都含 `path`、`content`、`bytes` 和 `sha256`。导入时提交 `{"revision":1,"files":[{"path":"采购/字段.md","content":"金额以分计。"}]}`。助手在 `inputs/采购/字段.md` 看到该文件，从 `agent/src/business.ts` 读取所选源码。候选文件只读。
+`files` 提供显式上传的资料，`sourceFiles` 提供所选封包经摘要核验的公开业务源码、接口、测试、脚本和原生交接说明。两者的条目都含 `path`、`content`、`bytes` 和 `sha256`。导入单份文本可以提交 `{"revision":1,"files":[{"path":"采购/字段.md","content":"金额以分计。"}]}`。助手在 `inputs/采购/字段.md` 看到该文件，从 `agent/src/business.ts` 读取所选源码。候选文件只读。
 
-每个工程最多导入 32 个文件，单份最多 64 KiB，合计最多 192 KiB。二进制、系统私钥或依赖目录等跳过项由 `skipped` 给出路径和原因。HTTP 接口接收路径和正文；电脑或服务器上其他文件不会随之导入。重复提交相同正文保留当前修订号。生成入队时，平台在同一事务保存所选包摘要和资料正文，之后编辑工作区只影响后续作业。装配助手和生成器会参考上传的 SKILL.md 及关联说明，将适用方法写进草稿和智能体。上传资料不自动安装 Skill 或授权工具。
+普通文本接口支持每个工程最多 32 份单独上传的文本，单份最多 64 KiB，合计最多 192 KiB。二进制、系统私钥或依赖目录等跳过项由 `skipped` 给出路径和原因。
 
-桌面在内存中解开 ZIP（最大 16 MiB、512 项，读取内容最多 4 MiB），将文本文件按相对路径提交。选择资料后发送消息会先上传，再以返回的 revision 发消息。工作区对识别出的配置和凭据返回 sensitive=true 和隐藏提示，bytes 和 sha256 仍对应原文件。装配模型读取脱敏材料。原生智能体会将程序和配置平铺到 scripts/，配置原文保存在项目和包中，授权下载者可读取，请只上传本项目必要凭据。
+ZIP 接口接收最多 50 MiB 的原始 ZIP，最多 512 个条目（包括目录）、展开最多 128 MiB。文件使用归档内的完整相对路径，包括依赖、字体、脚本、CSS 和配置。导入只读取和校验字节。服务拒绝加密条目、链接、越界路径、重复名称和文件与目录的冲突。整个工作区累计最多 512 个文件、128 MiB。相同路径的新内容更新工作区，重复上传同一份资料保留修订号。发送消息或生成操作入队时，服务在同一事务固定基线候选、单独上传的文本及 ZIP 文件摘要。
+
+ZIP 资料返回原始字节数与 SHA-256。二进制返回 `binary:true` 和空 `content`，普通文本预览最多 16 KiB，截断时附 `truncated:true`。识别出的配置和凭据附 `sensitive:true`，文本原文在工作区响应中隐藏。封存包通过 `skill-assets/` 加归档内路径保留原件，授权下载者可读取。发送消息前先上传所选资料，再使用返回的 `revision`。
 
 ## 两个中台之间的包流转
 
@@ -94,3 +97,7 @@ MCP 的 `outputSchema` 描述标准回执的 `value.structuredContent`。目录�
 使用装配平台 Key 调用 `GET /v1/assembly/agents/{agentId}/candidates/{packageDigest}/files`。服务检查项目归属和封存摘要，返回 `packageDigest`、`files[]`。每项含 `index`、相对路径 `path`、字节数 `bytes`、文件摘要 `sha256` 及是否为 UTF-8 文本的 `text`。
 
 在同一地址追加 `/{index}` 读取文件元数据、首页 `content` 和总页数 `pages`。追加 `/{index}/pages/{page}` 可按页读取，每页最多 32768 个 Unicode 字符，页码从 0 开始。二进制文件返回 `content: null`。编号只对指定包有效。查看文件不运行候选代码。
+
+### 原生会话的知识库范围
+
+原生智能体的 `datasetIds` 为空时，由工单运行时发现可用库。手选非空列表会进一步限制范围。新草稿无需绑定 `knowledge.retrieve`。中台通过工单租约提供目录、检索和原文阅读工具。装配平台只使用目录元数据，不保存连接密钥。旧版非原生执行仍按显式授权处理。

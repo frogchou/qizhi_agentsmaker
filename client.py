@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from store import ApiError
+from unpack import MAX_WIRE
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -28,6 +29,8 @@ class Middle:
         if not self.base or not self.token:
             raise ApiError(503, "装配平台尚未配置目标中台地址和服务 Key")
         payload = data if isinstance(data,bytes) else json.dumps(data,ensure_ascii=False).encode() if data is not None else None
+        if path in ("trials","releases") and payload and len(payload)>MAX_WIRE:
+            raise ApiError(413,"候选提交请求超过 200 MiB")
         request = Request(self.base+"/v1/assembly-platform/"+path, data=payload, method=method,
                           headers={"Authorization":"Bearer "+self.token,"Content-Type":content_type,**(headers or {})})
         try:

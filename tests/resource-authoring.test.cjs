@@ -224,3 +224,15 @@ test('read-tool fixtures follow the catalog result envelope and exact decoded fi
     await rm(dir,{recursive:true,force:true});
   }
 });
+
+test('native knowledge retrieval needs no pinned datasets or legacy capability',async()=>{
+ const workspacePath=await mkdtemp(join(tmpdir(),'native-kb-'));
+ try{
+   const candidate={...config,skills:[],mcpTools:[],datasetIds:[],capabilities:[]};
+   const body={kind:'draft',config:candidate,knowledgeUse:'retrieve',inputBindings:[],reply:'请核对'};
+   const answer=await proposeConfig({description:'按任务检索公司资料',config:{...candidate,useRuntimeNative:true},workspacePath,
+     options:{datasets:[],capabilities:[]},runner:{run:async()=>({lastMessage:JSON.stringify(body)})}});
+   assert.deepEqual(answer.config.datasetIds,[]);
+   assert.deepEqual(answer.config.capabilities,[]);
+ }finally{await rm(workspacePath,{recursive:true,force:true});}
+});

@@ -28,6 +28,8 @@ export type CodexRuntimeStatus = {
 export type CodexRunInput = {
   workspacePath: string;
   prompt: string;
+  /** Enables only the server-owned reader for this invocation's sanitized snapshot. */
+  skillReader?: boolean;
   outputSchemaPath?: string;
   /** Host-created copies of digest-verified visual acceptance inputs in this invocation's directory. */
   imagePaths?: readonly string[];
@@ -130,6 +132,11 @@ async function authoringArguments(input: CodexRunInput, command: string, prefix:
     ...inherited.flatMap(server => ['-c', 'mcp_servers.' + server.name + '={enabled=false,'
       + (server.transport === 'stdio' ? 'command=' + JSON.stringify(process.execPath) : 'url="http://127.0.0.1"') + '}']),
   ];
+  if(input.skillReader){
+    const name='qizhi_skill_files';
+    if(inherited.some(server=>server.name===name))throw Error('本地配置与装配资料工具重名。');
+    args.push('-c','mcp_servers.'+name+'={command='+JSON.stringify(process.execPath)+',args=['+JSON.stringify(join(__dirname,'skill-reader.cjs'))+','+JSON.stringify(cwd)+'],required=true}');
+  }
   return args;
 }
 

@@ -15,7 +15,8 @@ from client import Middle
 import conversation
 from resource_catalog import FORMAT, apply_selection, capability_contracts, fixture_options, merge_catalog, preserve_unknown_selections, read_catalog, resource_references
 from store import ApiError, DIGEST, SELECTIONS, Store, string
-from unpack import unpack_bytes
+from unpack import ArchiveLimit, MAX_ARCHIVE, MAX_CONTENT, MAX_FILES, MAX_WIRE, unpack_bytes
+import workspace_assets
 
 ROOT = Path(__file__).resolve().parent
 
@@ -160,7 +161,10 @@ class Studio:
         project=self.store.get(key)
         digest=string(data,"packageDigest",64,DIGEST)
         try:
-            raw=base64.b64decode(string(data,"archiveBase64",16*1024*1024),validate=True)
+            encoded = data.get("archiveBase64")
+            if isinstance(encoded,str) and len(encoded)>4*((MAX_ARCHIVE+2)//3):
+                raise ApiError(413,"候选 ZIP 超过容量限制")
+            raw=base64.b64decode(string(data,"archiveBase64",MAX_WIRE),validate=True)
         except (ValueError,binascii.Error) as exc:
             raise ApiError(400,"归档编码无效") from exc
         with tempfile.TemporaryDirectory(dir=self.store.root) as tmp:
@@ -168,7 +172,9 @@ class Studio:
             path.mkdir()
             try:
                 unpack_bytes(raw,path)
-            except (ValueError,OSError,RuntimeError,EOFError,zipfile.BadZipFile) as exc:
+            except ArchiveLimit as exc:
+                raise ApiError(413,str(exc)) from exc
+            except (OSError,*workspace_assets.ZIP_ERRORS) as exc:
                 raise ApiError(400,"候选 ZIP 无效") from exc
             config=engine({"action":"verify","path":str(path),"digest":digest})
             if config["agentId"]!=key:
@@ -209,17 +215,51 @@ class Studio:
         if data is not None:
             if set(data)!={"revision","files"} or type(data["revision"]) is not int or not isinstance(data["files"],list):
                 raise ApiError(400,"请提供 revision 和文件列表，每项包含相对路径和 UTF-8 正文")
+            if any(not isinstance(f,dict) or set(f)!={"path","content"} for f in data["files"]):
+                raise ApiError(400,"每个文件只接受相对路径和 UTF-8 正文")
             if data["revision"]!=state["revision"]:
                 raise ApiError(409,"草稿已更新，请刷新工作区后重试")
             try:
                 merged=engine({"action":"mergeWorkspace","current":state["files"],"files":data["files"]})
             except ApiError as exc:
                 raise ApiError(400,str(exc)) from exc
-            state=self.store.save_workspace(key,data["revision"],merged["files"])
+            with tempfile.TemporaryDirectory(dir=self.store.root) as tmp:
+                staged=workspace_assets.stage_text_edits(self.store.root,Path(tmp),state["files"],merged["files"])
+                state=self.store.save_workspace(key,data["revision"],merged["files"],staged)
             skipped=merged["skipped"]
+        return self.workspace_view(key,state,skipped)
+
+    def workspace_zip(self,key,revision,payload):
+        with self.store.connection() as db:
+            state=self.store.workspace_state(key,db)
+        if state["revision"]!=revision:
+            raise ApiError(409,"草稿已更新，请刷新工作区后重试")
+        with tempfile.TemporaryDirectory(dir=self.store.root) as tmp:
+            try:
+                staged=workspace_assets.stage_assets(self.store.root,Path(tmp),payload)
+            except ArchiveLimit as exc:
+                raise ApiError(413,str(exc)) from exc
+            except workspace_assets.ZIP_ERRORS as exc:
+                raise ApiError(400,"ZIP 无效，或包含不支持的条目和路径") from exc
+            previews=[{"path":f["path"],"content":f["content"]} for f,_ in staged]
+            hidden=set(engine({"action":"classifyWorkspacePreviews","files":previews})["sensitivePaths"])
+            merged={f["path"]:f for f in state["files"]}
+            for record,_ in staged:
+                if record["path"] in hidden:
+                    record.update(sensitive=True,content="")
+                merged[record["path"]]=record
+            state=self.store.save_workspace(key,revision,list(merged.values()),staged)
+        return self.workspace_view(key,state,[])
+
+    def workspace_view(self,key,state,skipped):
         digest=state["basePackageDigest"]
         sources=engine({"action":"workspaceSources","agentId":key,"previous":{"digest":digest,"path":str(self.candidate_dir(digest))}}) if digest else []
-        files=[{**f,"content":"[含配置或密钥，已隐藏原文]"} if f.get("sensitive") else f for f in state["files"]]
+        files=[]
+        for record in state["files"]:
+            file={k:v for k,v in record.items() if k in ("path","content","bytes","sha256","sensitive","binary","truncated")}
+            if file.get("sensitive") and not file.get("binary"):
+                file["content"]="[含配置或密钥，已隐藏原文]"
+            files.append(file)
         return {**state,"files":files,"sourceFiles":sources,"skipped":skipped}
 
     def _author(self,op,project,messages,mode):
@@ -303,9 +343,16 @@ class Studio:
         root=self.candidate_dir(digest)
         output=io.BytesIO()
         with zipfile.ZipFile(output,"w",zipfile.ZIP_DEFLATED) as archive:
+            total=count=0
             for path in sorted(root.rglob("*")):
                 if path.is_file() and not path.is_symlink():
+                    count+=1
+                    total+=path.stat().st_size
+                    if count>MAX_FILES or total>MAX_CONTENT:
+                        raise ApiError(413,"候选内容超过容量限制")
                     archive.write(path,path.relative_to(root).as_posix())
+        if output.tell()>MAX_ARCHIVE:
+            raise ApiError(413,"候选 ZIP 超过容量限制")
         return row["version"],output.getvalue()
 
     def package(self, key, digest):
