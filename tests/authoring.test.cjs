@@ -175,6 +175,31 @@ test('a tool question is repaired within the turn and a genuine business questio
   }finally{await rm(workspacePath,{recursive:true,force:true});}
 });
 
+test('assembly tasks are performed now and never converted into runtime workflow by a bad proposal',async()=>{
+  const {proposeConfig}=require('../packages/assembled-agent/src/generator.ts');
+  const workspacePath=await mkdtemp(join(tmpdir(),'studio-separation-'));
+  const config={agentId:'video-kit',displayName:'产品视频',version:'1.0.0',capability:'video.make',
+    description:'制作产品宣传视频',workflow:'接收素材，使用随包工具制作并交付成片',criteria:[],skills:[],mcpTools:[],datasetIds:[],capabilities:[]};
+  const draft={kind:'draft',config,knowledgeUse:'none',inputBindings:[]};
+  const wrong={...draft,config:{...config,workflow:'一、智能体包装配\n从用户指定的 https://github.com/example/kit 自主下载 Skill，将其内置到智能体包中。\n二、制作成片。'}};
+  const attempt=async (description,replies,extra={})=>proposeConfig({description,workspacePath,...extra,
+    runner:{run:async()=>({lastMessage:JSON.stringify(replies.shift())})}});
+  try{
+    const task='你从我给你的地址自己下载吧，如果运行这个skill的条件不具备，在执行skill前要补齐软件依赖上的不足。';
+    const receipt={source:'github',count:3,entries:['kit/SKILL.md'],dependencies:['requirements.txt']};
+    const fixed=await attempt(task,[wrong,draft],{assemblyAction:receipt});
+    assert.equal(fixed.config.workflow,config.workflow);
+    assert.equal((await attempt(task,[wrong,wrong],{assemblyAction:receipt})).kind,'answer');
+    const inspect='请帮我检查上传的脚本缺少哪些依赖，列出来给我。';
+    assert.equal((await attempt(inspect,[draft,{kind:'answer',reply:'需要 ffmpeg。',config:null,question:null}])).reply,'需要 ffmpeg。');
+    assert.equal((await attempt('把上传的文件分析一下，列出依赖。',[draft,draft])).kind,'answer');
+    assert.equal((await attempt(task,[{...draft,reply:'已安装所有依赖并发布智能体包。'},draft],{assemblyAction:receipt})).reply,undefined);
+    const runtime='新建一个智能体，每次接到工单后由智能体从 GitHub 下载 Skill 并检查文件。';
+    const down={...draft,config:{...config,workflow:'从 GitHub 下载 Skill 并检查文件。'}};
+    assert.equal((await attempt(runtime,[down])).kind,'draft');
+  }finally{await rm(workspacePath,{recursive:true,force:true});}
+});
+
 test('resuming a legacy draft sends the same instructions as a draft with no obsolete blocker',async()=>{
   const {proposeConfig}=require('../packages/assembled-agent/src/generator.ts');
   const workspacePath=await mkdtemp(join(tmpdir(),'studio-resume-'));
@@ -207,7 +232,9 @@ test('workspace merges UTF-8 text with the project file policy and rejects colli
   assert.equal(mergeWorkspace(files,[{path:'business/notes.md',content:'升级'}]).files[1].content,'升级');
   assert.throws(()=>mergeWorkspace(files,[{path:'Business/other.md',content:'a'}]),/重名/);
   assert.throws(()=>mergeWorkspace(files,[{path:'../other.md',content:'a'}]),/路径/);
-  assert.throws(()=>mergeWorkspace([],Array.from({length:33},(_,i)=>({path:i+'.md',content:'a'}))),/32/);
+  const many=mergeWorkspace([],Array.from({length:1024},(_,i)=>({path:i+'.md',content:i?'a':'长文本'.repeat(50000)})));
+  assert.equal(many.files.length,1024);
+  assert.equal(many.files[0].bytes,450000);
 });
 
 test('uploaded Skill and its references guide the draft and generated handoff without granting tools',async()=>{

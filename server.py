@@ -6,6 +6,9 @@ import os
 import re
 import shutil
 import sys
+import errno
+import io
+import tempfile
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -13,39 +16,47 @@ from urllib.parse import parse_qs, urlsplit
 
 from studio import ApiError, Store, Studio
 from unpack import MAX_WIRE
-from workspace_assets import MAX_ZIP
 
 
-def body(handler, limit):
+def body(handler, limit=None, output=None):
+    target = output if output is not None else io.BytesIO()
+    total = 0
+
+    def transfer(size):
+        nonlocal total
+        if size < 0:
+            raise ApiError(400,"请求长度无效")
+        total += size
+        if limit is not None and total > limit:
+            raise ApiError(413,"请求超过容量限制")
+        while size:
+            chunk = handler.rfile.read(min(65536, size))
+            if not chunk:
+                raise ApiError(400,"请求不完整")
+            target.write(chunk)
+            size -= len(chunk)
+
     if handler.headers.get("Transfer-Encoding","").lower()=="chunked":
         if handler.headers.get("Content-Length") is not None:
             raise ApiError(400,"请求长度无效")
-        data=bytearray()
         while True:
             line=handler.rfile.readline(128)
             if not re.fullmatch(rb"[0-9A-Fa-f]{1,12}\r\n",line):
                 raise ApiError(400,"分块请求格式无效")
             size=int(line,16)
-            if len(data)+size>limit:
-                raise ApiError(413,"请求超过容量限制")
-            if not size:
-                if handler.rfile.readline(3)!=b"\r\n":
-                    raise ApiError(400,"无效的分块请求结尾")
-                return bytes(data)
-            chunk=handler.rfile.read(size)
-            if len(chunk)!=size or handler.rfile.read(2)!=b"\r\n":
+            transfer(size)
+            if handler.rfile.read(2)!=b"\r\n":
                 raise ApiError(400,"分块请求不完整")
-            data.extend(chunk)
-    try:
-        size=int(handler.headers.get("Content-Length","0"))
-    except ValueError as exc:
-        raise ApiError(400,"请求长度无效") from exc
-    if not 0<=size<=limit:
-        raise ApiError(413,"请求超过容量限制")
-    data=handler.rfile.read(size)
-    if len(data)!=size:
-        raise ApiError(400,"请求不完整")
-    return data
+            if not size:
+                break
+    else:
+        try:
+            transfer(int(handler.headers.get("Content-Length","0")))
+        except ValueError as exc:
+            raise ApiError(400,"请求长度无效") from exc
+    if output is None:
+        return target.getvalue()
+    target.seek(0)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -81,17 +92,28 @@ class Handler(BaseHTTPRequestHandler):
             if not content_type.startswith("multipart/form-data;"):
                 raise ApiError(400,"请使用 file 字段上传附件")
             return studio.test.call("POST","trials/uploads",body(self,101*1024*1024),content_type=content_type)
-        if method=="POST" and len(parts)==3 and parts[0]=="agents" and parts[2]=="workspace-zip":
-            if self.headers.get_content_type()!="application/zip":
-                raise ApiError(415,"请提交 application/zip 原始文件")
+        endpoint = parts[2] if len(parts)==3 and parts[0]=="agents" else None
+        if method=="POST" and endpoint in ("workspace-zip","workspace-upload"):
+            batch = endpoint == "workspace-upload"
+            expected = "application/octet-stream" if batch else "application/zip"
+            if self.headers.get_content_type()!=expected:
+                raise ApiError(415,"请提交 "+expected+" 原始文件")
             query=parse_qs(urlsplit(self.path).query,keep_blank_values=True)
-            revisions=query.get("revision",[])
-            if set(query)!={"revision"} or len(revisions)!=1 or not re.fullmatch(r"[1-9][0-9]{0,17}",revisions[0]):
-                raise ApiError(400,"请在查询参数中提供有效的 revision")
-            return studio.workspace_zip(parts[1],int(revisions[0]),body(self,MAX_ZIP))
+            fields={"revision":r"[1-9][0-9]{0,17}"}
+            if batch:
+                fields.update(upload=r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",offset=r"0|[1-9][0-9]{0,18}",final=r"[01]")
+            if query.keys()!=fields.keys() or any(len(query[k])!=1 or not re.fullmatch(rule,query[k][0]) for k,rule in fields.items()):
+                raise ApiError(400,"请提供有效的修订号和上传参数")
+            revision = int(query["revision"][0])
+            studio.check_revision(parts[1], revision)
+            with tempfile.TemporaryFile(dir=studio.store.root) as source:
+                body(self,output=source)
+                if batch:
+                    return studio.upload_chunk(parts[1],revision,source,query["upload"][0],int(query["offset"][0]),query["final"][0]=="1")
+                return studio.workspace_zip(parts[1],revision,source)
         data={}
         if method in ("POST","PATCH"):
-            raw=body(self,MAX_WIRE if len(parts)==3 and parts[0]=="agents" and parts[2]=="candidates" else 512*1024)
+            raw=body(self,None if endpoint=="workspace" else MAX_WIRE if endpoint=="candidates" else 512*1024)
             try:
                 data=json.loads(raw) if raw else {}
             except (ValueError,UnicodeError) as exc:
@@ -183,6 +205,11 @@ class Handler(BaseHTTPRequestHandler):
             self.response(exc.status,{"message":str(exc)})
         except (BrokenPipeError, ConnectionResetError,TimeoutError):
             self.close_connection=True
+        except OSError as exc:
+            if exc.errno in (errno.ENOSPC, getattr(errno,"EDQUOT",None)):
+                self.response(507,{"message":"装配服务磁盘空间不足，请清理空间后重试"})
+            else:
+                self.response(500,{"message":"读写装配资料失败"})
         except Exception:
             import traceback
             traceback.print_exc(file=sys.stderr)

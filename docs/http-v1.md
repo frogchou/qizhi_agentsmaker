@@ -22,13 +22,14 @@
 | DELETE /agents/{id} | 归档本地编辑项目。正式中台状态及封存历史保留。 |
 | GET /agents/{id}/workspace | 返回 agentId、revision、basePackageDigest、files、sourceFiles 和 skipped。可用查询参数 basePackageDigest 查看本工程较早的封包。 |
 | POST /agents/{id}/workspace | 传 revision 和 files，每项为 {path,content}。路径相对于导入资料根目录，同名文件替换，未提交的文件保留。成功返回更新后的工作区。上传会递增项目修订号，当前可生成的草稿保留就绪状态。旧修订返回 409。 |
-| POST /agents/{id}/workspace-zip?revision={revision} | 请求体为 ZIP 原始字节，Content-Type 为 application/zip。成功返回与 GET workspace 相同的结构。无效归档返回 400，修订冲突返回 409，超限返回 413。 |
+| POST /agents/{id}/workspace-zip?revision={revision} | 请求体为 ZIP 原始字节，Content-Type 为 application/zip。成功返回与 GET workspace 相同的结构。无效归档返回 400，修订冲突返回 409，存储空间不足返回 507。 |
+| POST /agents/{id}/workspace-upload?revision={revision}&upload={uuid}&offset={bytes}&final={0或1} | 接收 application/octet-stream 分块。中间块返回下一字节位置 offset，末块成功返回同 GET workspace。UUID 由客户端生成，偏移从零开始、连续递增。修订或偏移冲突返回 409，格式错误 400，空间不足 507。 |
 | POST /agents/{id}/messages | 传 message、requestId，可选 revision、basePackageDigest。异步返回 operationId、state。刷新详情即可恢复用户消息和完成后的助手答复。 |
 | PATCH /agents/{id}/draft | 提交当前 revision 及 displayName、description、workflow、capability、criteria 五个字段，返回更新后的项目详情。仅可编辑已就绪草稿。名称和职责同步到项目，保留资源、脚本、绑定与基线，已封存包不变。验收要求为去重字符串数组，原文未变的要求保留策略。修订过期或有进行中的操作返回 409。 |
 | POST /agents/{id}/generate | 对话客户端传 revision 和 requestId，确认当前可生成草稿。旧客户端继续传 instruction 以及可选 basePackageDigest，按原有单次工作说明流程生成。两者都返回 operationId、state。 |
 | GET /operations/{operationId} | 返回 operationId、kind（message 或 generate）、state、message 和 packageDigest。状态为 queued、running、completed 或 failed；工作阶段、答复或失败原因记录在 message。成功生成候选时返回摘要。新生成记录另含 progress，按时间正序给出最近 200 条阶段变化，每条包括 state、message、createdAt（UTC）。历史记录没有事件时读取 message。 |
 | GET /agents/{id}/candidates/{packageDigest}/archive | 验证项目归属与封存摘要后返回 application/zip 附件，包含包内完整配置和脚本。使用与发布相同的文件树。下载者可能读到配置中的凭据，请妥善保管。 |
-| POST /agents/{id}/candidates | 导入已封存候选，传 packageDigest 和 archiveBase64，返回项目、版本和摘要。封存包传输上限为 ZIP 145 MiB、展开 144 MiB、600 项，JSON 请求体上限 200 MiB。试跑和送审传递同一封存包。 |
+| POST /agents/{id}/candidates | 导入已封存候选，传 packageDigest 和 archiveBase64，返回项目、版本和摘要。独立的封存包 Base64 传输上限为 ZIP 145 MiB，JSON 请求体上限 200 MiB。普通程序仍单独校验，随包资源的数量和展开字节数不计入程序限制。试跑和送审传递同一封存包。 |
 | POST /uploads | multipart 的 file 字段；返回 upload 对象。 |
 | POST /agents/{id}/trials | 传 packageDigest、requestId、goal，可选 trialMode、input、inputIds；返回 trialId、taskId 及状态。 |
 | GET /trials/{trialId}、GET /trials/{trialId}/task | 查询状态、验收与工单详情。 |
@@ -57,11 +58,15 @@
 
 `files` 提供显式上传的资料，`sourceFiles` 提供所选封包经摘要核验的公开业务源码、接口、测试、脚本和原生交接说明。两者的条目都含 `path`、`content`、`bytes` 和 `sha256`。导入单份文本可以提交 `{"revision":1,"files":[{"path":"采购/字段.md","content":"金额以分计。"}]}`。助手在 `inputs/采购/字段.md` 看到该文件，从 `agent/src/business.ts` 读取所选源码。候选文件只读。
 
-普通文本接口支持每个工程最多 32 份单独上传的文本，单份最多 64 KiB，合计最多 192 KiB。二进制、系统私钥或依赖目录等跳过项由 `skipped` 给出路径和原因。
+工作区不设单文件大小、文件数、ZIP 大小、展开量或累计上传量配额。实际受主机磁盘、内存、网络和文件系统约束。单独选择 UTF-8 文本时，二进制、系统私钥或依赖目录等跳过项由 skipped 给出路径和原因。
 
-ZIP 接口接收最多 50 MiB 的原始 ZIP，最多 512 个条目（包括目录）、展开最多 128 MiB。文件使用归档内的完整相对路径，包括依赖、字体、脚本、CSS 和配置。导入只读取和校验字节。服务拒绝加密条目、链接、越界路径、重复名称和文件与目录的冲突。整个工作区累计最多 512 个文件、128 MiB。相同路径的新内容更新工作区，重复上传同一份资料保留修订号。发送消息或生成操作入队时，服务在同一事务固定基线候选、单独上传的文本及 ZIP 文件摘要。
+批量传输将每个文件的 UTF-8 JSON 单行头、LF 换行和指定长度的原始字节依次拼接。例如头部为 {"kind":"text","path":"资料/说明.md","size":3}，其后换行并跟三个字节。kind 支持 text 和 zip。分块边界可以在任意字节，桌面端使用 4 MiB 分块，只有末块通过校验才整体更新工作区。上传中断后使用新 UUID 重传，超过一天的未完成临时文件在新批次开始时清理。
 
-ZIP 资料返回原始字节数与 SHA-256。二进制返回 `binary:true` 和空 `content`，普通文本预览最多 16 KiB，截断时附 `truncated:true`。识别出的配置和凭据附 `sensitive:true`，文本原文在工作区响应中隐藏。封存包通过 `skill-assets/` 加归档内路径保留原件，授权下载者可读取。发送消息前先上传所选资料，再使用返回的 `revision`。
+ZIP 保留原始相对路径和字节。仅允许指向同一顶层目录内已验证普通文件或目录的相对别名，按原文件内容展开，不在磁盘创建符号链接。拒绝加密条目、越界、嵌套或悬空链接、重复路径和文件目录冲突。同路径新内容更新工作区，重复上传相同内容保留修订号。发送消息或生成操作会固定本次资料快照。
+
+当用户明确要求导入或内置公开 GitHub Skill 时，可从本轮或明确指代的用户历史消息解析唯一的 HTTPS 仓库根地址。下载仅访问 codeload.github.com 的默认分支归档，不使用凭据或跟随跳转。用户指定已上传的 ZIP 时优先核对工作区。助手核对入口和依赖声明，在本次操作快照中保存原件，不在装配机执行下载内容。失败时保留原草稿。生成、试跑和送审仍需各自的用户操作。
+
+ZIP 资料返回原始字节数与 SHA-256。二进制返回 `binary:true` 和空 `content`，采用资产存储的文本预览最多 16 KiB，截断时附 `truncated:true`。识别出的配置和凭据附 `sensitive:true`，文本原文在工作区响应中隐藏。封存包通过 `skill-assets/` 加归档内路径保留原件，授权下载者可读取。发送消息前先上传所选资料，再使用返回的 `revision`。
 
 ## 两个中台之间的包流转
 

@@ -1,15 +1,12 @@
 import { createHash } from 'node:crypto';
 
 export const assetPrefix = 'skill-assets/';
-export const maxAssetFiles = 512;
-export const maxAssetBytes = 128 * 1024 * 1024;
-export const maxCandidateBytes = 144 * 1024 * 1024;
-
+// Legacy sealed-candidate Base64 transport, never a workspace asset quota.
 export const maxCandidateArchiveBytes = 145 * 1024 * 1024;
 
 export type AssetEntry = {path:string; sizeBytes:number; sha256:string};
 
-function invalid(): never { throw new Error('随包资源清单中的路径、摘要、文件数量或大小无效。'); }
+function invalid(): never { throw new Error('随包资源清单中的路径、摘要或大小无效。'); }
 const reservedName = /^(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i;
 const shortName = /^[^ .~]{1,6}~[1-9]\d*(?:\.[^ .]{1,3})?$/i;
 
@@ -25,12 +22,11 @@ export function checkedAssetPath(path:unknown) {
 export function assetManifest(build: {skillAssets?:unknown}): AssetEntry[] {
   const rows = build.skillAssets;
   if (rows === undefined) return [];
-  if (!Array.isArray(rows) || rows.length > maxAssetFiles) invalid();
+  if (!Array.isArray(rows)) invalid();
   const paths = new Map<string,{path:string; file:boolean}>();
-  let total = 0;
   for (const row of rows) {
     if (!row || Object.keys(row).length !== 3 || typeof row.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(row.sha256) ||
-        !Number.isSafeInteger(row.sizeBytes) || row.sizeBytes < 0 || (total += row.sizeBytes) > maxAssetBytes) invalid();
+        !Number.isSafeInteger(row.sizeBytes) || row.sizeBytes < 0) invalid();
     const parts = checkedAssetPath(row.path).split('/');
     let path = parts[0];
     for (let i = 1; i < parts.length; i++) {
@@ -45,11 +41,9 @@ export function assetManifest(build: {skillAssets?:unknown}): AssetEntry[] {
 
 /** Hash the original bytes. Path order is independent of the upload or directory traversal order. */
 export function describeAssets(assets:ReadonlyMap<string,Buffer>):AssetEntry[] {
-  if (assets.size > maxAssetFiles) invalid();
-  let total = 0;
   const rows:AssetEntry[] = [];
   for (const [path, bytes] of assets) {
-    if (!Buffer.isBuffer(bytes) || (total += bytes.length) > maxAssetBytes) invalid();
+    if (!Buffer.isBuffer(bytes)) invalid();
     rows.push({path, sizeBytes:bytes.length, sha256:createHash('sha256').update(bytes).digest('hex')});
   }
   rows.sort((a,b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);

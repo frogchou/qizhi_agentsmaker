@@ -7,7 +7,7 @@ import ts from 'typescript';
 import { stringify } from 'yaml';
 import { AgentManifestSchema, type AgentManifest } from '../../agent-protocol/src/schemas.js';
 import { toTypeBoxSchema } from '../../agent-protocol/src/capability-schema.js';
-import { assetManifest, assetPrefix, describeAssets, maxCandidateBytes } from '../../agent-protocol/src/candidate-assets.js';
+import { assetManifest, assetPrefix, describeAssets } from '../../agent-protocol/src/candidate-assets.js';
 import { skillBundleDigest } from '../../codex-runtime/src/assembly-resources-skill.js';
 import { publicCapabilityCatalog } from './capability-contracts.js';
 import { candidateContracts } from './business-contracts.js';
@@ -233,23 +233,27 @@ function digestFiles(contents:Map<string,Buffer>) {
   }
   return digester.digest('hex');
 }
-async function scan(root:string,dir:string,found:string[],allowed:readonly string[]) {
+async function scan(root:string,dir:string,found:string[],allowed:ReadonlySet<string>,directories:ReadonlySet<string>) {
   for (const entry of await readdir(join(root,dir),{withFileTypes:true})) {
     const name = dir ? dir+'/'+entry.name : entry.name;
-    if (entry.isDirectory() && allowed.some(f=>f.startsWith(name+'/'))) await scan(root,name,found,allowed);
-    else if (entry.isFile() && (name==='seal.json' || allowed.includes(name))) found.push(name);
+    if (entry.isDirectory() && directories.has(name)) await scan(root,name,found,allowed,directories);
+    else if (entry.isFile() && (name==='seal.json' || allowed.has(name))) found.push(name);
     else throw new Error('候选快照存在未封存的文件、目录或链接。');
   }
 }
 /** Verification and execution use the very same read buffers, avoiding a verify-then-reopen race. */
 export async function readSnapshot(packagePath:string,expectedDigest?:string,includeSeal=false) {
   const root = await canonicalDirectory(packagePath);
-  const build=await readRegular(root,'build.json',maxCoreBytes);
+  const build=await readRegular(root,'build.json',Number.MAX_SAFE_INTEGER);
   const metadata=JSON.parse(build.toString('utf8'));
   const scripts=scriptManifest(metadata), assets=assetManifest(metadata);
   const packageFiles=[...files,...scripts.map(s=>s.path),...assets.map(a=>a.path)];
   const found:string[]=[];
-  await scan(root,'',found,packageFiles);
+  const directories=new Set<string>();
+  for(const path of packageFiles) {
+    for(let i=path.indexOf('/');i>=0;i=path.indexOf('/',i+1))directories.add(path.slice(0,i));
+  }
+  await scan(root,'',found,new Set(packageFiles),directories);
   if (found.length!==packageFiles.length+1) throw new Error('候选快照不完整。');
   const sealBytes = await readRegular(root,'seal.json',256);
   const seal = JSON.parse(sealBytes.toString('utf8'));
@@ -257,9 +261,9 @@ export async function readSnapshot(packagePath:string,expectedDigest?:string,inc
     Object.keys(seal).length!==1 || expectedDigest!==undefined && expectedDigest!==seal.packageDigest) throw new Error('候选封存摘要与指定版本不一致。');
   const contents=new Map<string,Buffer>();
   const assetEntries=new Map(assets.map(entry=>[entry.path,entry]));
-  const assetBytes=assets.reduce((sum,entry)=>sum+entry.sizeBytes,0);
-  // Keep the established bound for packages without an asset tree.
-  let remaining=(assets.length ? Math.min(16*1024*1024,maxCandidateBytes-sealBytes.length-assetBytes) : maxCoreBytes)-build.length;
+  // Count executable metadata separately from the variable-length, validated asset inventory.
+  const coreBytes=assets.length?Buffer.byteLength(json({...metadata,skillAssets:undefined})):build.length;
+  let remaining=(assets.length ? 16*1024*1024 : maxCoreBytes)-coreBytes;
   if (remaining<0) throw new Error('候选快照超过大小限制。');
   for (const name of packageFiles) {
     const asset=assetEntries.get(name);

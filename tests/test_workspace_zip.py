@@ -104,7 +104,61 @@ class ZipWorkspaceTests(unittest.TestCase):
         self.assertEqual(current[binary["path"]], frozen[binary["path"]])
         self.assertEqual(self.upload(zip_bytes([("KIT/style.css", "alias")]), 3)[0], 400)
 
-    def test_rejects_invalid_archives_and_limits_without_mutating_revision(self):
+    def test_imports_large_workspaces_without_file_count_or_byte_quotas(self):
+        data = zip_bytes([(f"kit/notes/{n}.txt", "x") for n in range(1250)] +
+                         [("kit/asset.bin", bytes(129 * 1024 * 1024))])
+        status, result = self.upload(data)
+        self.assertEqual(status, 200, result.get("message"))
+        self.assertEqual(len(result["files"]), 1251)
+        self.assertEqual(result["files"][0]["bytes"], 129 * 1024 * 1024)
+        contents = "正文" * 120_000
+        status, result = self.text_upload(2, [{"path":f"doc-{n}.txt","content":contents if n == 0 else "ok"} for n in range(530)])
+        self.assertEqual(status, 200, result.get("message"))
+        self.assertEqual(len(result["files"]), 1781)
+        with self.store.connection() as db:
+            files = self.store.workspace_state("zip-project", db)["files"]
+        first = next(f for f in files if f["path"] == "doc-0.txt")
+        self.assertEqual(first["sha256"], hashlib.sha256(contents.encode()).hexdigest())
+
+    def test_batch_chunks_remain_invisible_until_one_atomic_revision(self):
+        parts=[]
+        for kind,path,data in [("zip","一.zip",zip_bytes([("hello.md","你好")])),
+                               ("text","docs/file.md",b"test\n"*25000),
+                               ("zip","two.zip",zip_bytes([("image.png",b"\x89PNG")]))]:
+            parts.extend([(json.dumps(dict(kind=kind,path=path,size=len(data)))+"\n").encode(),data])
+        raw=b"".join(parts)
+        def send(offset,last,data):
+            return self.call(f"workspace-upload?revision=1&upload=5e85c08a-5f76-4b37-8a4c-5dd50ad716ca&offset={offset}&final={last}",data,"application/octet-stream")
+        self.assertEqual(send(0,0,raw[:137])[0],200)
+        self.assertEqual(self.store.get("zip-project")["revision"],1)
+        self.assertEqual(send(136,1,raw[137:])[0],409)
+        status,result=send(137,1,raw[137:])
+        self.assertEqual(status,200,result.get("message"))
+        self.assertEqual(result["revision"],2)
+        self.assertEqual([f["path"] for f in result["files"]],["docs/file.md","hello.md","image.png"])
+        self.assertEqual(result["files"][0]["bytes"],125000)
+        self.assertEqual(send(0,1,raw)[0],409)
+
+    def test_rejects_bad_batch_with_no_partial_or_escaped_files(self):
+        data=b'{"kind":"text","path":"valid.md","size":1}\na{"kind":"text","path":"../escape.txt","size":2}\nxx'
+        path="workspace-upload?revision=1&upload=8a3da561-8524-400b-8f07-a61c0af9244c&offset=0&final=1"
+        self.assertEqual(self.call(path,data,"application/octet-stream")[0],400)
+        self.assertEqual(self.store.get("zip-project")["revision"],1)
+        self.assertFalse((self.store.root / "assets").exists())
+
+    def test_internal_directory_alias_becomes_regular_assets_without_following_host_paths(self):
+        alias = zipfile.ZipInfo("kit/workbench/demosrc")
+        alias.create_system = 3
+        alias.external_attr = (stat.S_IFLNK | 0o777) << 16
+        data = zip_bytes([(alias, "../demos"), ("kit/demos/one/demo.txt","示例")])
+        status, result = self.upload(data)
+        self.assertEqual(status, 200, result.get("message"))
+        self.assertEqual([f["path"] for f in result["files"]],["kit/demos/one/demo.txt","kit/workbench/demosrc/one/demo.txt"])
+        self.assertEqual(result["files"][0]["sha256"],result["files"][1]["sha256"])
+        for target in ("../../../outside", "/etc", "../workbench", "../../kit/demos", "../missing"):
+            self.assertEqual(self.upload(zip_bytes([(alias,target),("kit/demos/file","x")]),2)[0],400)
+
+    def test_rejects_invalid_archives_without_mutating_revision(self):
         link = zipfile.ZipInfo("link")
         link.create_system = 3
         link.external_attr = (stat.S_IFLNK | 0o777) << 16
@@ -122,11 +176,6 @@ class ZipWorkspaceTests(unittest.TestCase):
         encrypted = bytearray(zip_bytes([("file", "bytes")]))
         encrypted[encrypted.index(b"PK\x01\x02") + 8] |= 1
         self.assertEqual(self.upload(encrypted)[0], 400)
-        with patch("workspace_assets.MAX_EXPANDED", 10):
-            self.assertEqual(self.upload(zip_bytes([("x", b"y" * 20)]))[0], 413)
-        self.assertEqual(self.upload(zip_bytes([(str(i), "") for i in range(513)]))[0], 413)
-        with patch("server.MAX_ZIP", 3):
-            self.assertEqual(self.upload(b"four")[0], 413)
         self.assertEqual(self.call("workspace-zip", b"")[0], 400)
         self.assertEqual(self.call("workspace-zip?revision=1&revision=2", b"")[0], 400)
         self.assertEqual(self.call("workspace-zip?revision=1", b"", "application/json")[0], 415)

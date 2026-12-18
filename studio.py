@@ -5,6 +5,8 @@ import os
 import hashlib
 import subprocess
 import signal
+import threading
+import shutil
 import time
 import tempfile
 import zipfile
@@ -13,6 +15,7 @@ from pathlib import Path
 
 from client import Middle
 import conversation
+import skill_import
 from resource_catalog import FORMAT, apply_selection, capability_contracts, fixture_options, merge_catalog, preserve_unknown_selections, read_catalog, resource_references
 from store import ApiError, DIGEST, SELECTIONS, Store, string
 from unpack import ArchiveLimit, MAX_ARCHIVE, MAX_CONTENT, MAX_FILES, MAX_WIRE, unpack_bytes
@@ -78,6 +81,7 @@ def engine(data,on_progress=None):
 class Studio:
     def __init__(self, store, test=None, production=None):
         self.store=store
+        self.upload_lock=threading.Lock()
         self.test=test or Middle("test")
         self.production=production or Middle("production")
         self.jobs=ThreadPoolExecutor(max_workers=2,thread_name_prefix="assembly")
@@ -229,26 +233,63 @@ class Studio:
             skipped=merged["skipped"]
         return self.workspace_view(key,state,skipped)
 
-    def workspace_zip(self,key,revision,payload):
+    def check_revision(self,key,revision):
+        with self.store.connection() as db:
+            if self.store.agent(key,db)["revision"] != revision:
+                raise ApiError(409,"草稿已更新，请刷新工作区后重试")
+
+    def upload_chunk(self,key,revision,source,upload,offset,final):
+        folder=self.store.root/".uploads"
+        folder.mkdir(mode=0o700,exist_ok=True)
+        token=hashlib.sha256(f"{key}:{revision}:{upload}".encode()).hexdigest()
+        path=folder/(token+".part")
+        with tempfile.TemporaryDirectory(dir=folder) as tmp:
+            claimed=Path(tmp)/"upload"
+            with self.upload_lock:
+                if not offset:
+                    for pending in folder.glob("*.part"):
+                        if pending.stat().st_mtime < time.time()-86400:
+                            pending.unlink()
+                if (path.stat().st_size if path.exists() else 0)!=offset:
+                    raise ApiError(409,"上传位置已改变，请重新上传")
+                try:
+                    with path.open("ab") as output:
+                        shutil.copyfileobj(source,output,65536)
+                        position=output.tell()
+                    if position==offset:
+                        raise ApiError(400,"上传分块为空")
+                    if not final:
+                        return {"offset":position}
+                    path.replace(claimed)
+                except Exception:
+                    path.unlink(missing_ok=True)
+                    raise
+            with claimed.open("rb") as payload:
+                return self.workspace_zip(key,revision,payload,batch=True)
+
+    def merge_staged(self,state,staged):
+        previews=[{"path":f["path"],"content":f["content"]} for f,_ in staged]
+        hidden=set(engine({"action":"classifyWorkspacePreviews","files":previews})["sensitivePaths"])
+        merged={f["path"]:f for f in state["files"]}
+        for record,_ in staged:
+            if record["path"] in hidden:
+                record.update(sensitive=True,content="")
+            merged[record["path"]]=record
+        return list(merged.values())
+
+    def workspace_zip(self,key,revision,payload,*,batch=False):
         with self.store.connection() as db:
             state=self.store.workspace_state(key,db)
         if state["revision"]!=revision:
             raise ApiError(409,"草稿已更新，请刷新工作区后重试")
         with tempfile.TemporaryDirectory(dir=self.store.root) as tmp:
             try:
-                staged=workspace_assets.stage_assets(self.store.root,Path(tmp),payload)
-            except ArchiveLimit as exc:
-                raise ApiError(413,str(exc)) from exc
+                stage=workspace_assets.stage_batch if batch else workspace_assets.stage_assets
+                staged=stage(self.store.root,Path(tmp),payload)
             except workspace_assets.ZIP_ERRORS as exc:
-                raise ApiError(400,"ZIP 无效，或包含不支持的条目和路径") from exc
-            previews=[{"path":f["path"],"content":f["content"]} for f,_ in staged]
-            hidden=set(engine({"action":"classifyWorkspacePreviews","files":previews})["sensitivePaths"])
-            merged={f["path"]:f for f in state["files"]}
-            for record,_ in staged:
-                if record["path"] in hidden:
-                    record.update(sensitive=True,content="")
-                merged[record["path"]]=record
-            state=self.store.save_workspace(key,revision,list(merged.values()),staged)
+                raise ApiError(400,"文件不完整，或包含不支持的条目和路径") from exc
+            files=self.merge_staged(state,staged)
+            state=self.store.save_workspace(key,revision,files,staged)
         return self.workspace_view(key,state,[])
 
     def workspace_view(self,key,state,skipped):
@@ -271,6 +312,17 @@ class Studio:
                 work=Path(tmp)
                 candidate=work/"candidate"
                 frozen=project["workspace"]
+                action=None
+                if mode=="message":
+                    try:
+                        action=skill_import.prepare(self,op,project,messages,work)
+                    except skill_import.ImportIssue as exc:
+                        with self.store.connection(True) as db:
+                            conversation.finish_turn(db,op,project,{"kind":"answer","reply":"未导入 Skill，已保留原草稿。"+str(exc)})
+                        return
+                    if action:
+                        project["assemblyAction"]=action
+                        self._progress(op,"running",skill_import.summary(action))
                 digest=frozen["basePackageDigest"]
                 previous={"path":str(self.candidate_dir(digest)),"digest":digest} if digest else None
                 context={"materials":frozen["files"],"previous":previous}
@@ -280,8 +332,13 @@ class Studio:
                                    ("将基于已有版本更新。" if previous else "将创建新的智能体包。"))
                 else:
                     self._progress(op,"running","本机 Codex 正在阅读本轮对话与草稿")
-                    proposal=engine({"action":"propose","work":tmp,"project":project,"messages":messages,"options":contract["options"],
-                                     "platformRules":{key:contract.get(key) for key in ("agentRules","transactions")},**context},lambda msg:self._progress(op,"running",msg))
+                    try:
+                        proposal=engine({"action":"propose","work":tmp,"project":project,"messages":messages,"options":contract["options"],
+                                         "platformRules":{key:contract.get(key) for key in ("agentRules","transactions")},**context},lambda msg:self._progress(op,"running",msg))
+                    except ApiError:
+                        if not action:
+                            raise
+                        proposal={"kind":"answer","reply":"本轮未能完成草稿分析。资料已保留，可以重试。"}
                     config=None
                     if proposal.get("kind")=="draft":
                         config={**proposal["config"], "agentId":project["agentId"],"version":project["version"],
@@ -346,11 +403,13 @@ class Studio:
             total=count=0
             for path in sorted(root.rglob("*")):
                 if path.is_file() and not path.is_symlink():
-                    count+=1
-                    total+=path.stat().st_size
+                    relative=path.relative_to(root).as_posix()
+                    if not relative.startswith("skill-assets/") and relative!="build.json":
+                        count+=1
+                        total+=path.stat().st_size
                     if count>MAX_FILES or total>MAX_CONTENT:
                         raise ApiError(413,"候选内容超过容量限制")
-                    archive.write(path,path.relative_to(root).as_posix())
+                    archive.write(path,relative)
         if output.tell()>MAX_ARCHIVE:
             raise ApiError(413,"候选 ZIP 超过容量限制")
         return row["version"],output.getvalue()

@@ -2,6 +2,7 @@
 import io
 import re
 import stat
+import shutil
 import sys
 import unicodedata
 import zipfile
@@ -46,29 +47,7 @@ class PathTree:
         self.explicit.add(key)
 
 
-class _LimitedEntries(list):
-    def __init__(self, limit):
-        super().__init__()
-        self.limit = limit
-
-    def append(self, item):
-        if len(self) >= self.limit:
-            raise ArchiveLimit("ZIP 条目数超过限制")
-        super().append(item)
-
-
-class BoundedZip(zipfile.ZipFile):
-    # Enforce the count while zipfile reads the central directory (its declared count is untrusted).
-    def __init__(self, payload, limit):
-        self.entry_limit = limit
-        super().__init__(io.BytesIO(payload))
-
-    def _RealGetContents(self):
-        self.filelist = _LimitedEntries(self.entry_limit)
-        super()._RealGetContents()
-
-
-def checked_members(archive, byte_limit):
+def checked_members(archive, byte_limit=None, *, internal_aliases=False):
     tree = PathTree()
     members = []
     total = 0
@@ -77,7 +56,7 @@ def checked_members(archive, byte_limit):
         tree.add(path, entry.is_dir())
         mode = stat.S_IFMT(entry.external_attr >> 16)
         expected = stat.S_IFDIR if entry.is_dir() else stat.S_IFREG
-        if (entry.flag_bits & (1 | 0x20 | 0x40) or mode not in (0, expected)
+        if (entry.flag_bits & (1 | 0x20 | 0x40) or (mode not in (0, expected) and not (internal_aliases and not entry.is_dir() and mode == stat.S_IFLNK))
                 or entry.external_attr & 0x400 or entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
                 or entry.is_dir() and entry.file_size):
             raise ValueError("ZIP 含有链接、加密条目或不支持的文件类型")
@@ -86,7 +65,7 @@ def checked_members(archive, byte_limit):
                 if source.read(1):
                     raise ValueError("ZIP 目录含有文件内容")
         total += entry.file_size
-        if total > byte_limit:
+        if byte_limit is not None and total > byte_limit:
             raise ArchiveLimit("ZIP 展开内容超过容量限制")
         members.append((entry, path))
     if not any(not entry.is_dir() for entry, _ in members):
@@ -97,8 +76,14 @@ def checked_members(archive, byte_limit):
 def unpack_bytes(payload, destination):
     if len(payload) > MAX_ARCHIVE:
         raise ArchiveLimit("候选 ZIP 超过容量限制")
-    with BoundedZip(payload, MAX_FILES) as archive:
-        for entry, path in checked_members(archive, MAX_CONTENT):
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        members = checked_members(archive, None)
+        core = [entry for entry, path in members if not path.startswith("skill-assets/") and path != "build.json"]
+        if len(core) > MAX_FILES or sum(entry.file_size for entry in core) > MAX_CONTENT:
+            raise ArchiveLimit("候选程序超过容量限制")
+        if sum(entry.file_size for entry, _ in members) > shutil.disk_usage(destination).free:
+            raise OSError(28, "磁盘空间不足")
+        for entry, path in members:
             if not path.startswith("skill-assets/") and any(p.startswith(".") for p in path.split("/")):
                 raise ValueError("无效的候选文件名")
             target = destination.joinpath(*path.split("/"))

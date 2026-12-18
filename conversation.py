@@ -1,5 +1,6 @@
 """SQLite records for authoring turns and version-scoped drafts."""
 import json
+import skill_import
 
 
 SCHEMA = """
@@ -58,7 +59,10 @@ def finish_turn(db, op, project, proposal, config=None):
     kind = proposal["kind"]
     if kind == "draft":
         text = proposal.get("reply") or f"已整理《{project['displayName']}》的职责、工作步骤和验收条件，可以确认生成。"
-        draft.update(state="ready",config=config,question=None,pendingRequirement=None,requestedChange=project["instruction"])
+        change=project["instruction"]
+        if project.get("assemblyAction"):
+            change="按已确认的业务说明使用随包资源。"+config["description"]+"\n"+config["workflow"]
+        draft.update(state="ready",config=config,question=None,pendingRequirement=None,requestedChange=change)
         draft["resourceReferences"]=proposal.get("resourceReferences")
         draft["capabilityContracts"]=proposal.get("capabilityContracts")
     elif kind == "clarification":
@@ -80,6 +84,8 @@ def finish_turn(db, op, project, proposal, config=None):
         text = proposal["reply"]
     else:
         raise ValueError("装配引擎返回了未知的对话结果")
+    if project.get("assemblyAction"):
+        text=skill_import.summary(project["assemblyAction"])+"\n"+text
     if current["revision"] != project["revision"] or current["version"] != version:
         kind="stale"
         text += "\n此回复基于提问时的草稿，当前编辑内容已经更新。"

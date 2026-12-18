@@ -1,4 +1,6 @@
 import hashlib
+import io
+import zipfile
 import http.client
 import json
 import os
@@ -82,6 +84,8 @@ class ConversationTests(unittest.TestCase):
 
     def engine(self,data,on_progress=None):
         self.calls.append(data)
+        if data["action"]=="classifyWorkspacePreviews":
+            return {"sensitivePaths":[]}
         if data["action"]=="generate":
             candidate=Path(data["path"])
             candidate.mkdir()
@@ -219,6 +223,71 @@ class ConversationTests(unittest.TestCase):
 
     def detail(self):
         return self.http_call("GET",self.url)[1]
+
+    def test_skill_import_is_real_preserves_previous_turn_and_prefers_upload(self):
+        source="https://github.com/example/demo-kit"
+        self.message("参考这个 Skill "+source+"，想做产品视频。先解释怎么做。","explain")
+        self.studio.jobs.run()
+        def download(repo,out):
+            self.assertEqual(repo,"example/demo-kit")
+            with zipfile.ZipFile(out,"w") as z:
+                z.writestr("demo-kit-HEAD/SKILL.md","说明")
+                z.writestr("demo-kit-HEAD/requirements.txt","moviepy")
+                z.writestr("demo-kit-HEAD/media.png",b"\0\xff")
+        with patch("skill_import.download",side_effect=download) as fetch:
+            _,op=self.message("你从我给你的地址自己下载吧，如果运行这个skill的条件不具备，在执行skill前要补齐软件依赖上的不足。","get")
+            self.studio.jobs.run()
+            detail=self.detail()
+            self.assertEqual(detail["revision"],4)  # two messages and one new workspace snapshot
+            self.assertIn("已导入",detail["messages"][-1]["content"])
+            self.assertIn("requirements.txt",detail["messages"][-1]["content"])
+            self.assertNotIn("自己下载",detail["draft"]["requestedChange"])
+            self.assertEqual(len(self.calls[-1]["materials"]),3)
+            with self.store.connection() as db:
+                frozen=json.loads(db.execute("SELECT files FROM operation_workspaces WHERE operation=?",(op["operationId"],)).fetchone()[0])
+                self.assertEqual(len(frozen),3)
+                self.assertEqual(len(self.store.workspace_state("reporter",db)["files"]),3)
+            self.message("这次我上传了 skill ZIP 包，把它内置到智能体包，重新封装，用它制作视频。","again")
+            self.studio.jobs.run()
+            self.assertEqual(fetch.call_count,1)
+            self.assertIn("工作区",self.detail()["messages"][-1]["content"])
+
+    def test_stale_download_cannot_replace_user_upload(self):
+        def changed(repo,out):
+            self.store.save_workspace("reporter",2,[{"path":"mine.md","content":"keep"}])
+            with zipfile.ZipFile(out,"w") as z:
+                z.writestr("demo-HEAD/SKILL.md","demo")
+        with patch("skill_import.download",side_effect=changed):
+            _,op=self.message("把这个 Skill https://github.com/example/demo 内置到智能体包中","stale")
+            self.studio.jobs.run()
+            self.assertEqual(self.store.operation(op["operationId"])["state"],"failed")
+        self.assertEqual(self.detail()["materialPaths"],["mine.md"])
+
+    def test_import_failure_is_an_answer_not_a_new_workflow(self):
+        self.message("draft","first")
+        self.studio.jobs.run()
+        before=self.detail()["draft"]
+        with patch("skill_import.download",side_effect=OSError("secret")) as fetch:
+            self.message("请把这个skill https://github.com/example/kit 内置到智能体包中","get")
+            self.studio.jobs.run()
+            self.assertEqual(fetch.call_count,1)
+        reply=self.detail()["messages"][-1]
+        self.assertEqual(reply["outcome"],"answer")
+        self.assertNotIn("secret",reply["content"])
+        self.assertIn("未导入",reply["content"])
+        self.assertEqual(self.detail()["draft"],before)
+
+    def test_only_act_on_explicit_operator_links(self):
+        from skill_import import requested_repository
+        url="https://github.com/example/demo"
+        request="你自己从刚才的地址下载这个 skill"
+        self.assertEqual(requested_repository([dict(role="user",content=url),dict(role="user",content=request)]),"example/demo")
+        self.assertEqual(requested_repository([dict(role="user",content="把这个skill："+url+" 内置到智能体包中")]),"example/demo")
+        self.assertIsNone(requested_repository([dict(role="assistant",content=url),dict(role="user",content=request)]))
+        for text in ["不要下载这个 skill "+url, "能下载这个skill吗？"+url,"每次接到工单，让智能体下载这个skill "+url,
+                     "你帮我下载这个 skill https://github.com/evil/demo.git/../../bad","下载这个 skill https://github.com/owner/name@evil.net",
+                     "下载这个 skill https://github.com.evil.net/o/r","下载这个 skill https://github.com/x/y?token=foo"]:
+            self.assertIsNone(requested_repository([dict(role="user",content=text)]),text)
 
     def test_real_http_dialogue_persists_and_generation_only_consumes_reviewed_draft(self):
         self.assertEqual(self.agent["description"],"")

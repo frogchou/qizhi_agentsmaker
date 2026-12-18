@@ -52,12 +52,11 @@ function skipReason(path:string,content:string) {
   if(privateProjectPath(path) && (privateProjectPath(parts.slice(0,-1).join('/'),true) || !configName.test(path) && !/\.(?:json|ya?ml|ini|cfg|env|toml|conf|properties|txt)$/i.test(leaf))) return '凭据或私有配置文件';
   if(parts.some(p=>excludedDirs.has(p)) || leaf==='.ds_store' || leaf==='thumbs.db') return '依赖、构建产物或缓存';
   if(binaryExtension.test(leaf)) return '二进制文件';
-  if(Buffer.byteLength(content)>64*1024) return '单个文件超过 64 KiB';
   if(Buffer.from(content).toString('utf8')!==content || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(content)) return '不是有效的 UTF-8 文本';
 }
 
 export function mergeWorkspace(current:Material[],submitted:Material[]) {
-  if(!Array.isArray(submitted)||!submitted.length||submitted.length>512) throw new Error('请选择 1 至 512 个待检查的文件。');
+  if(!Array.isArray(submitted)||!submitted.length) throw new Error('请选择待检查的文件。');
   const merged=new Map(current.map(f=>[f.path,f])),seen=new Map<string,string>(),skipped=[];
   for(const f of submitted){
     const path=checkedPath(f?.path),content=f.content;
@@ -70,8 +69,6 @@ export function mergeWorkspace(current:Material[],submitted:Material[]) {
     else merged.set(path,describeMaterial({path,content}));
   }
   const files=[...merged].sort(([a],[b])=>a<b?-1:a>b?1:0).map(([,file])=>file.assetFile?file:describeMaterial({path:file.path,content:file.content}));
-  const loose=files.filter(f=>!f.assetFile);
-  if(loose.length>32 || loose.reduce((sum,f)=>sum+Buffer.byteLength(f.content),0)>192*1024) throw new Error('每份草稿最多 32 个文本文件、总计 192 KiB。');
   const names=new Map<string,{name:string;leaf:boolean}>();
   for(const {path} of files) {
     const parts=path.split('/');

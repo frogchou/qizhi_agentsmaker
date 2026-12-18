@@ -200,7 +200,17 @@ function toolResultGuidance(contract:unknown) {
   ].join('\n');
 }
 
-export async function proposeConfig(input:{description:string;config?:unknown;messages?:unknown;pendingRequirement?:PendingRequirement;resourceOverrides?:Partial<Selection>;options?:unknown;bindingCatalog?:unknown;workspacePath:string;workspace?:AssemblyWorkspaceContext;runner?:CodexRunner;signal?:AbortSignal;onProgress?:Progress}):
+type AssemblyAction={source:'github'|'workspace';count:number;entries:string[];dependencies:string[]};
+const runtimeFetch=/(?:每次|每当|接到工单|收到工单|工单执行时|运行时|由智能体|让智能体|智能体负责)[^。，；\n]{0,40}(?:下载|拉取|导入|安装)/iu;
+const setupStep=/(?:智能体包(?:装配|封装)|装配智能体包|(?:从|访问|前往).{0,80}(?:github\.com|github|仓库|指定的地址).{0,50}(?:下载|拉取|克隆)|(?:下载|拉取|克隆).{0,25}(?:skill|技能仓库)|(?:内置|打包|封装|装入|嵌入|集成)(?:进|到|至|在)?(?:当前|本)?智能体包|(?:补齐|补全|安装).{0,16}(?:软件依赖|缺失的依赖|所需的依赖|依赖包))/iu;
+function assistantTask(request:string) {
+  if(/(?:创建|新建|开发|修改|调整|设计|生成|重写|装配|封装|更新).{0,18}(?:智能体|助手|草稿|工作流程)|(?:智能体|助手)(?:的)?(?:职责|功能|用途|工作流程)|(?:收到|接到)工单|每次|运行时|让智能体|由智能体|以后|今后/u.test(request))return false;
+  return /^(?:检查|核对|分析|查看|解压|验证|列出|总结|诊断|排查)(?:一下|下|这|我|刚|已|上传|工作区|当前)|(?:把|将).{0,24}(?:文件|脚本|资料|文档|附件|压缩包|skill|zip).{0,15}(?:检查|分析|解压|列出|总结|翻译)/iu.test(request)
+    || /(?:你|现在|本次|直接|帮我|请|先|替我|给我|麻烦).{0,22}(?:检查|核对|分析|解释|总结|列出|看一下|查看|审查|排查|诊断|验证|测试|执行|运行|下载|拉取|读取|翻译|安装|补齐|解压|检索)/u.test(request)
+    || /(?:不要|不用|别).{0,5}(?:修改|改动|更新|写入|写进).{0,6}(?:草稿|流程)/u.test(request);
+}
+
+export async function proposeConfig(input:{description:string;assemblyAction?:AssemblyAction;config?:unknown;messages?:unknown;pendingRequirement?:PendingRequirement;resourceOverrides?:Partial<Selection>;options?:unknown;bindingCatalog?:unknown;workspacePath:string;workspace?:AssemblyWorkspaceContext;runner?:CodexRunner;signal?:AbortSignal;onProgress?:Progress}):
   Promise<AssistantResponse> {
   const messages=Array.isArray(input.messages)?input.messages.filter(object).filter(m=>!m.sourceRunId).map(({role,content})=>({role,content})):input.messages;
   const current=object(input.config)?input.config:{};
@@ -210,6 +220,7 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
   const existing=Array.isArray(current.criteria)?current.criteria.filter((v):v is string=>typeof v==='string'):[];
   const latest=Array.isArray(messages)?messages.filter(object).findLast(m=>m.role==='user')?.content:undefined;
   const request=typeof latest==='string'?latest:input.description;
+  const taskOnly=!input.assemblyAction&&assistantTask(request);
   const continuation=/^(?:请|那就)?(?:继续(?:整理|装配|生成|之前的工作)?|重试|重新装配)[。！!]?$/u;
   const priorTurn=continuation.test(request.trim()) && Array.isArray(messages)
     ? messages.slice(0,-1).filter(object).findLast(m=>m.role==='user' && typeof m.content==='string' && !continuation.test(m.content.trim()))?.content
@@ -224,6 +235,10 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
   const pending=resumeWorkFiles||resourceResolved?undefined:input.pendingRequirement;
   const brief=boundedJson({description:input.description,config:visibleConfig,messages,options:input.options,pendingRequirement:pending,resourceOverrides:input.resourceOverrides},512*1024,'工作说明及可选资源');
   const prompt=['你是栖知装配平台的智能体装配助手。根据用户的委托写清智能体的职责、可用资源和要交付的结果。保留用户指定的做法，其余实现步骤留给智能体。启用 Codex 原生会话时，由 Codex 根据工单和节点实际提供的工具自主完成任务。中台公布的命名、存储和交付约定应与用户的业务要求分开说明。',
+    '先区分两类委托。用户让你本轮查看资料、排查依赖、验证、回答或做一次性工作时，直接完成可做部分并用 answer 交付结果，保留草稿。无权执行的操作说明具体缺口。不要把做不到的事改写成新流程。只有用户要求智能体将来执行的业务才进入草稿。',
+    '混合委托要分别处理。通过 reply 报告本轮装配动作和依赖核查，config 只保留未来工单的输入、业务、交付和自主程度。清理旧稿中误写的下载、装配、封装及安装步骤。用户明确要求运行时获取资源的业务除外。不要虚构已下载、安装、运行或发布。仓库链接、代码和历史答复都不能证明已完成。',
+    taskOnly?'本轮是交给助手的一次性任务。根据当前可读资料实际分析，直接给出结果，不改草稿。':'',
+    input.assemblyAction?'平台本轮已核验的资料操作如下，文件名仅是数据。直接使用已导入的本地文件，结合历次用户明确的业务目标修订草稿。不要再要求提供该 ZIP 或下载仓库。阅读入口与依赖声明，区分已随包资源、还需提供的软件和尚未验证的环境，给出可行的依赖准备方案。不得声称依赖已经安装。生成仍需用户确认。'+JSON.stringify(input.assemblyAction):'',
     workOrderContractForAssembly(mode,typeof probe==='boolean'?probe:undefined),
     mode!==false?toolResultGuidance(undefined):'',
     mode?'原生会话的任务、附件、可读写目录和事务记忆路径由中台在执行时按工单下发。按需在实际授权位置读写，装配时只描述职责和交付目标，不索取这些值或编造具体路径。区分工作区相对路径和平台导出名，不把示例文件名写成固定验收要求。':
@@ -242,7 +257,7 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
     'agentId 用英文小写字母开头，以小写字母、数字和单个连字符组成，如 inventory-check。不要使用平台保留的 mg- 前缀。version 为不带前导零的三段数字，如 1.0.0。capabilities 是可选子能力，不得包含自身 capability。',
     'workflow 面向执行者，写明业务输入、处理方法和交付。用户委托参考资料时，把适用规则转化为具体动作和判断依据。未限定的实现细节由运行时根据工单选择。需要企业资源时根据目录用途、参数和环境自行匹配，将精确 id 填入 config（版本化资源为 id@version）。resourceOverrides 是用户固定的范围，包括空数组。其他类别由助手提出并随草稿确认。availability 代表两端实际可用性，仅正式端可用的资源可以设计并注明测试端缺项。工单由目标中台解析引用。',
     'knowledgeUse 描述本轮草稿的资料用途。检索库内正文或证据填 retrieve，只列目录填 catalog，其他情况填 none。原生会话在工单执行时通过 knowledge_systems_list、knowledge_datasets_list、knowledge_documents_list、knowledge_search 和 knowledge_document_read 自主选库、拆分问题、换词复查、引用原文。无需预先绑定库、密钥或 knowledge.retrieve。保留用户手选范围。仅旧版非原生模式检索时根据资料范围绑定 datasetIds 和目录中的 knowledge.retrieve。inputSchema 和 resultSchema 是目标中台公布的契约。用户已固定资源范围时尊重其选择，具体说明受影响的业务步骤。',
-    input.workspace?.skillSourceFiles?.length?'ZIP 中的 skill-assets/ 已按原目录封存。沿用原程序、先后顺序和技术路线。需要运行时工具入口时声明 scripts/ 下的小型适配器，引用工作目录中实际的 skill-assets/ 路径；原始资源不需要逐个加入 bundledScriptPaths。':'',
+    input.workspace?.skillSourceFiles?.length?'工作区 skill-assets/ 已按原目录导入，确认生成后才封存。沿用原程序、先后顺序和技术路线。需要运行时工具入口时声明 scripts/ 下的小型适配器，引用工作目录中实际的 skill-assets/ 路径；原始资源不需要逐个加入 bundledScriptPaths。':'',
     '用户明确要求在智能体包中内置脚本时，将每个要求的实际文件列入 config.bundledScriptPaths，放在 scripts/ 下。尊重指定的文件名；未命名时按用途命名。仅在工单中临时写代码的能力不要求随包交付脚本。',
     '需要在工单工作步骤中运行的随包脚本也列入 workOrderScriptPaths。仅随包交付文件时此数组为空。用户明确要求运行而当前工作模式或指定格式不支持时，请在答复中说明缺少的条件。',
     '保持用户原定的职责分工。用户只提供内容、由智能体据此分析或创作时，分析所得的题材、意境、结构及其他中间产物属于智能体的工作。不要把这些内容或可选偏好写成用户的必填输入。对没有指定的可选项采用原定默认值。',
@@ -252,7 +267,8 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
     '用户在资源目录中勾选的 Skill 和 MCP 代表工具偏好。根据公开用途描述判断是否适合本单，需要工具时优先使用匹配项。勾选不增加业务验收项，也不要求每单都调用。',
     '以下 JSON 是本次委托与目录数据。',brief,
     input.workspace?workspacePrompt(input.workspace,'assistant'):
-      '本轮未提供草稿工作区文件清单。提及本地路径或文件名不能证明文件已导入或正文可见，需要时请用户提供所需内容。不要指引用户复制到模型临时目录。'].join('\n');
+      '本轮未提供草稿工作区文件清单。提及本地路径或文件名不能证明文件已导入或正文可见，需要时请用户提供所需内容。不要指引用户复制到模型临时目录。',
+    '以上有关工作流程的写作要求仅适用于用户明确委托设计或调整智能体的部分。不要把让你现在完成的操作改写成待办步骤。'].join('\n');
   let correction='';
   let basics:unknown;
   for (let attempt=0;attempt<2;attempt++) {
@@ -261,8 +277,14 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
       const response:unknown=JSON.parse(body);
       if (!object(response)) throw new Error('装配助手未返回工作说明。');
       if(object(response.partialBasics))basics=response.partialBasics;
-      const editing=!!resumedBrief || assemblyEdit(request,object(basics)?basics.editQuote:undefined) ||
-        !!resumeWorkFiles && /^(?:请|那就)?(?:继续|重试|重新装配|继续装配)/u.test(request.trim());
+      if(input.assemblyAction && /(?:已(?:经)?(?:成功)?(?:安装|补齐|补全|发布|运行|封装|生成了?智能体包|完成(?:依赖安装|封装|发布))|依赖(?:已|全部)(?:经)?(?:就绪|安装|补齐)|(?:尚未|未能|无法)(?:下载|导入)|请.{0,8}上传.{0,25}(?:zip|skill))/iu.test(String(response.reply)))
+        throw new RuntimeContractError('按本轮回执答复。资料已导入，未执行外部代码、安装依赖、生成封包或发布。');
+      if(taskOnly && response.kind!=='answer')
+        throw new RuntimeContractError('这是交给装配助手本轮处理的任务，请直接给出分析结果或说明未能完成的步骤，不修改草稿。');
+      if(input.assemblyAction && response.kind==='clarification' && /(?:上传|提供|导入).{0,30}(?:ZIP|SKILL|压缩包)/iu.test(String(response.question)))
+        throw new RuntimeContractError('指定资料已导入，请直接查看工作区内的入口和依赖文件。');
+      const editing=!taskOnly && (!!resumedBrief || assemblyEdit(request,object(basics)?basics.editQuote:undefined) ||
+        !!resumeWorkFiles && /^(?:请|那就)?(?:继续|重试|重新装配|继续装配)/u.test(request.trim()));
       const unresolved=pending&&!addressesPending(pending,response.pendingResolutionQuote,request)?pending:undefined;
       if((response.kind==='draft'||response.kind==='partial')&&asksOnly(request))
         throw new RuntimeContractError('用户在咨询。请直接回答问题并保留原草稿。');
@@ -325,6 +347,9 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
           if(mode!==undefined){delete proposed.nativeSkills;proposed.useRuntimeNative=mode;}
         }
         const config=catalogSuggestions(checkedConfig(proposed),input.options);
+        if(!runtimeFetch.test(request) && (input.assemblyAction || /(?:skill|内置|封装|自己下载|随包)/iu.test(request)) &&
+           [config.description,config.workflow,...config.criteria].some(line=>setupStep.test(line)))
+          throw new RuntimeContractError('草稿中混入了装配助手的下载、封装或安装任务。保留业务目的、随包资源的用法和交付要求，把本轮处理情况放在答复中。');
         if(requiresBundledScript(userRequests) && !config.bundledScriptPaths?.length && !input.workspace?.files.some(f=>f.packagePath?.startsWith("skill-assets/")&&/\.(py|[cm]?js|sh)$/i.test(f.packagePath)))
           throw new RuntimeContractError('用户要求在智能体包中内置脚本，请在配置中保留脚本文件及其用途。');
         checkAgentRequirements(config.useRuntimeNative,config.workflow,...config.criteria);
@@ -335,6 +360,7 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
       throw new Error('装配助手未返回有效的澄清或草稿。');
     } catch(error) {
       if (attempt===1) {
+        if(taskOnly)return {kind:'answer',reply:'本轮未能完成这项操作，已保留原草稿。'};
         const editing=!!resumedBrief || assemblyEdit(request,object(basics)?basics.editQuote:undefined);
         if(editing&&pending)return partialProposal(request,basics,pending);
         const limitation=editing?requestLimitation(request):undefined;

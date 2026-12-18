@@ -252,6 +252,26 @@ class Store:
                               AND revision=? AND json_extract(content,'$.state')='ready'""",(key,key,revision))
             return self.workspace_state(key, db)
 
+    def attach_import(self, op, project, files, staged):
+        """Publish a new revision, conditional on the exact operation snapshot."""
+        key=project["agentId"]
+        files=sorted(files,key=lambda f:f["path"])
+        encoded=json.dumps(workspace_assets.manifest(files),ensure_ascii=False)
+        with self.connection(True) as db:
+            row=self.agent(key,db)
+            active=db.execute("SELECT 1 FROM operations WHERE id=? AND agent=? AND revision=? AND state='running'",
+                              (op,key,project["revision"])).fetchone()
+            if not active or (row["version"],row["revision"])!=(project["version"],project["revision"]):
+                raise ApiError(409,"草稿已更新，未导入仓库，请刷新后重试")
+            workspace_assets.publish_assets(staged)
+            db.execute("""INSERT INTO draft_materials(agent,files) VALUES(?,?) ON CONFLICT(agent)
+                          DO UPDATE SET files=excluded.files""",(key,encoded))
+            db.execute("UPDATE operation_workspaces SET files=? WHERE operation=?",(encoded,op))
+            db.execute("UPDATE agents SET revision=revision+1 WHERE id=?",(key,))
+            db.execute("UPDATE operations SET revision=revision+1 WHERE id=?",(op,))
+        project["revision"]+=1
+        project["workspace"].update(files=files,revision=project["revision"])
+
     def enqueue(self, key, data, mode="legacy"):
         kind="message" if mode=="message" else "generate"
         fields={"message","requestId","revision","basePackageDigest"} if mode=="message" else {"instruction","requestId","revision","basePackageDigest"} if mode=="legacy" else {"revision","requestId"}

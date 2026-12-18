@@ -104,7 +104,7 @@ async function main(){
     const config={useRuntimeNative:true,...project.config,...project.draft?.config,...baseline,...choices,agentId:project.agentId,
       version:project.version,displayName:project.displayName,description};
     const options={...dialogueCatalog(input.options,config,input.messages??[]),platformContract:input.platformRules};
-    return proposeConfig({description,messages:input.messages,pendingRequirement:project.draft?.pendingRequirement??undefined,resourceOverrides:project.resourceOverrides,
+    return proposeConfig({description,assemblyAction:project.assemblyAction,messages:input.messages,pendingRequirement:project.draft?.pendingRequirement??undefined,resourceOverrides:project.resourceOverrides,
       config,options,bindingCatalog:input.options,workspacePath,workspace,onProgress});
   }
   if(input.action!=='generate') throw new Error('未知装配操作');
